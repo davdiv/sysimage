@@ -227,7 +227,7 @@ pub fn build_pkcs7_content_info(
     cert_der: &[u8],
     issuer_der: &[u8],
     serial_der: &[u8],
-    priv_key: &rsa::RsaPrivateKey,
+    priv_key: &rsa::PrivateKey,
     image_hash: &[u8],
 ) -> Result<Vec<u8>> {
     let (idc_full, idc_content) = build_idc(image_hash);
@@ -327,7 +327,7 @@ pub fn build_detached_signed_data(
     cert_der: &[u8],
     issuer_der: &[u8],
     serial_der: &[u8],
-    priv_key: &rsa::RsaPrivateKey,
+    priv_key: &rsa::PrivateKey,
     external_content: &[u8],
     signing_time: &str,
 ) -> Result<Vec<u8>> {
@@ -422,7 +422,7 @@ pub fn sign_pe(
     cert_der: &[u8],
     issuer_der: &[u8],
     serial_der: &[u8],
-    priv_key: &rsa::RsaPrivateKey,
+    priv_key: &rsa::PrivateKey,
 ) -> Result<Vec<u8>> {
     let image_hash = pe_image_hash(pe)?;
     let pkcs7 = build_pkcs7_content_info(cert_der, issuer_der, serial_der, priv_key, &image_hash)?;

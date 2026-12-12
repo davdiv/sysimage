@@ -24,7 +24,7 @@ use super::x509::{
 
 /// Per-key material generated for one role (PK / KEK / db).
 struct Key {
-    key: rsa::RsaPrivateKey,
+    key: rsa::PrivateKey,
     cert_der: Vec<u8>,
     issuer_der: Vec<u8>,
     serial_der: Vec<u8>,

@@ -163,7 +163,7 @@ pub fn build_auth(
     cert_der: &[u8],
     issuer_der: &[u8],
     serial_der: &[u8],
-    priv_key: &rsa::RsaPrivateKey,
+    priv_key: &rsa::PrivateKey,
 ) -> Result<Vec<u8>> {
     // Variable name as UTF-16LE (no NUL).
     let mut var_name_utf16 = Vec::with_capacity(var_name.len() * 2);

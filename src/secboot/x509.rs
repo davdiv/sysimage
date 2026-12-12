@@ -10,7 +10,6 @@ use base64::Engine;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::rand_core::OsRng;
 use rsa::sha2::Sha256;
 use rsa::signature::{SignatureEncoding, Signer};
 use sha1::{Digest as Sha1Digest, Sha1};
@@ -38,13 +37,13 @@ pub enum CertKind {
 }
 
 /// Generate a fresh RSA-2048 private key.
-pub fn generate_rsa_key() -> Result<rsa::RsaPrivateKey> {
-    rsa::RsaPrivateKey::new(&mut OsRng, 2048).map_err(|e| Error::msg(format!("RSA keygen: {e}")))
+pub fn generate_rsa_key() -> Result<rsa::PrivateKey> {
+    rsa::PrivateKey::new(&mut rand::rng(), 2048).map_err(|e| Error::msg(format!("RSA keygen: {e}")))
 }
 
 /// Load an RSA private key from a PKCS#8 PEM string.
-pub fn load_private_key_pem(pem: &str) -> Result<rsa::RsaPrivateKey> {
-    rsa::RsaPrivateKey::from_pkcs8_pem(pem).map_err(|e| Error::msg(format!("load key: {e}")))
+pub fn load_private_key_pem(pem: &str) -> Result<rsa::PrivateKey> {
+    rsa::PrivateKey::from_pkcs8_pem(pem).map_err(|e| Error::msg(format!("load key: {e}")))
 }
 
 /// Load an RSA private key from key-file bytes, transparently handling a
@@ -54,14 +53,14 @@ pub fn load_private_key_pem(pem: &str) -> Result<rsa::RsaPrivateKey> {
 /// exact bytes are the single key component used to derive the envelope key)
 /// and the decrypted PKCS#8 DER is parsed. Otherwise the bytes are parsed as a
 /// plaintext PKCS#8 PEM block, exactly like [`load_private_key_pem`].
-pub fn load_private_key(bytes: &[u8], passphrase: Option<&[u8]>) -> Result<rsa::RsaPrivateKey> {
+pub fn load_private_key(bytes: &[u8], passphrase: Option<&[u8]>) -> Result<rsa::PrivateKey> {
     if bytes.starts_with(&encrypt::MAGIC) {
         let passphrase = passphrase.ok_or_else(|| {
             Error::msg("encrypted private key: a passphrase is required to decrypt it")
         })?;
         let key = Zeroizing::new(encrypt::derive_key(&[passphrase])?);
         let der = Zeroizing::new(encrypt::decrypt_envelope(bytes, &key[..])?);
-        return rsa::RsaPrivateKey::from_pkcs8_der(&der)
+        return rsa::PrivateKey::from_pkcs8_der(&der)
             .map_err(|e| Error::msg(format!("load key: {e}")));
     }
     let pem = std::str::from_utf8(bytes).map_err(|e| Error::msg(format!("load key: {e}")))?;
@@ -74,7 +73,7 @@ pub fn load_private_key(bytes: &[u8], passphrase: Option<&[u8]>) -> Result<rsa::
 /// The plaintext is the PKCS#8 DER form of `key`. The resulting bytes can be
 /// read back with [`load_private_key`] (given the same passphrase) or with the
 /// standalone `senc decrypt` helper (`--key-file <passphrase>`).
-pub fn encrypt_private_key(key: &rsa::RsaPrivateKey, passphrase: &[u8]) -> Result<Vec<u8>> {
+pub fn encrypt_private_key(key: &rsa::PrivateKey, passphrase: &[u8]) -> Result<Vec<u8>> {
     let der = Zeroizing::new(private_key_pkcs8_der(key)?);
     let envelope_key = Zeroizing::new(encrypt::derive_key(&[passphrase])?);
     encrypt::encrypt_envelope(
@@ -85,23 +84,23 @@ pub fn encrypt_private_key(key: &rsa::RsaPrivateKey, passphrase: &[u8]) -> Resul
 }
 
 /// PKCS#8 private-key DER for `key`.
-pub fn private_key_pkcs8_der(key: &rsa::RsaPrivateKey) -> Result<Vec<u8>> {
+pub fn private_key_pkcs8_der(key: &rsa::PrivateKey) -> Result<Vec<u8>> {
     key.to_pkcs8_der()
         .map(|v| v.as_bytes().to_vec())
         .map_err(|e| Error::msg(format!("pkcs8: {e}")))
 }
 
 /// SubjectPublicKeyInfo DER (the bytes embedded in the X.509 cert) for `key`.
-pub fn public_key_spki_der(key: &rsa::RsaPrivateKey) -> Result<Vec<u8>> {
-    rsa::RsaPublicKey::from(key)
+pub fn public_key_spki_der(key: &rsa::PrivateKey) -> Result<Vec<u8>> {
+    rsa::PublicKey::from(key)
         .to_public_key_der()
         .map(|v| v.as_ref().to_vec())
         .map_err(|e| Error::msg(format!("spki: {e}")))
 }
 
 /// PKCS#1 RSAPublicKey DER (used to compute the SubjectKeyIdentifier).
-pub fn public_key_pkcs1_der(key: &rsa::RsaPrivateKey) -> Result<Vec<u8>> {
-    rsa::RsaPublicKey::from(key)
+pub fn public_key_pkcs1_der(key: &rsa::PrivateKey) -> Result<Vec<u8>> {
+    rsa::PublicKey::from(key)
         .to_pkcs1_der()
         .map(|v| v.as_ref().to_vec())
         .map_err(|e| Error::msg(format!("pkcs1: {e}")))
@@ -109,7 +108,7 @@ pub fn public_key_pkcs1_der(key: &rsa::RsaPrivateKey) -> Result<Vec<u8>> {
 
 /// RSA-PKCS1v1.5-SHA256 signature over `msg` (the message is hashed with
 /// SHA-256 internally, matching Authenticode / X.509 signing).
-pub fn rsa_sign_sha256(key: &rsa::RsaPrivateKey, msg: &[u8]) -> Result<Vec<u8>> {
+pub fn rsa_sign_sha256(key: &rsa::PrivateKey, msg: &[u8]) -> Result<Vec<u8>> {
     let signing_key = SigningKey::<Sha256>::new(key.clone());
     let sig = signing_key.sign(msg);
     Ok(sig.to_bytes().to_vec())
@@ -157,7 +156,7 @@ pub fn cert_to_pem(cert_der: &[u8]) -> String {
     to_pem("CERTIFICATE", cert_der)
 }
 
-pub fn private_key_to_pem(key: &rsa::RsaPrivateKey) -> Result<String> {
+pub fn private_key_to_pem(key: &rsa::PrivateKey) -> Result<String> {
     let der = private_key_pkcs8_der(key)?;
     Ok(to_pem("PRIVATE KEY", &der))
 }
@@ -187,7 +186,7 @@ fn name(cn: &str) -> Vec<u8> {
 /// `serial` is the raw serial bytes (big-endian); `not_before` / `not_after`
 /// are `YYMMDDHHMMSSZ` UTCTime strings. Returns the full Certificate DER.
 pub fn build_self_signed_cert(
-    key: &rsa::RsaPrivateKey,
+    key: &rsa::PrivateKey,
     subject_cn: &str,
     serial_be: &[u8],
     not_before: &str,

@@ -34,15 +34,14 @@ crc32c = "0.6"
 hex = "0.4"
 base64 = "0.23"
 # Secure Boot key generation / Authenticode PE signing (pure-Rust).
-# `rsa` 0.9 depends on `sha2` 0.10 and `rand_core` 0.6 (via `rand` 0.8), which
-# coexist with this project's `sha2` 0.11 / `rand_core` 0.10. Types that cross
-# the RSA API boundary use the re-exports `rsa::sha2` and `rsa::rand_core`.
-rsa = { version = "0.9", features = ["sha2"] }
-rand_core = "0.10"
+# `rsa` 0.10 aligns with this project's `sha2` 0.11 / `rand_core` 0.10
+# crypto stack. Types that cross the RSA API boundary use the re-export
+# `rsa::sha2`.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 # Misc
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 regex = "1"
-walkdir = "2"
+walkdir = "3"
 glob = "0.3"
 rand = "0.10"
 zstd = "0.14"
@@ -55,14 +54,15 @@ hadris-cpio = "2.5.0"    # CPIO newc writer  (default features include std/sync/
 hadris-part = { version = "2.5.0", features = ["std", "write", "rand", "crc"] }
 # Filesystem drivers. The published packages are `rust-fs-*` (formerly
 # `am-fs-*`); their library crates keep the `fs_*` names used in the source.
-# `rust-fs-erofs` 0.5.1+ moves to `rust-fs-core` 0.4 while `rust-fs-ext4` 0.8
-# still uses core 0.3; linking both core versions duplicates the `fs_core_*`
-# FFI symbols, so hold erofs on 0.5.0 until ext4 catches up.
+# `rust-fs-erofs` 0.5.1+ requires newer `rust-fs-core` lines while
+# `rust-fs-ext4` 0.8 still uses core 0.3; linking both core versions
+# duplicates the `fs_core_*` FFI symbols, so hold erofs on 0.5.0 until
+# ext4 catches up.
 rust-fs-erofs = "=0.5.0"
 rust-fs-ext4 = "0.8.0"
 rust-fs-core = "0.3.17"
 # LUKS2 (pure-Rust writer + reader; luks-core is used for read/decrypt interop)
-luks_core = { version = "0.1.8", package = "luks-core" }
+luks_core = { version = "0.2", package = "luks-core" }
 # Crypto primitives for the LUKS2 writer. luks-core (reader) still pins older
 # versions (sha2 0.10, aes 0.8, …); the two sides coexist because no crypto
 # types cross the `unlock_with_passphrase` API boundary.
@@ -85,10 +85,10 @@ zeroize = "1"
 senc = { path = "crates/senc" }
 thiserror = "2"
 schemars = "1.2.3"
-jsonschema = { version = "0.60", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 # Interface address enumeration for `sysimage netboot --interface` (pure-Rust
 # wrapper over the getifaddrs syscall; no subprocess).
-if-addrs = "0.15"
+if-addrs = "0.16"
 
 # Extended attributes are read with the same safe, syscall-backed API that
 # `tar` uses transitively. Target-gated because the crate is Unix-only.

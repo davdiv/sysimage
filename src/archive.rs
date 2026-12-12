@@ -247,11 +247,10 @@ fn walk_source_dir(
             continue;
         }
         let name = join_path(destination, &rel_str);
-        let meta = entry
-            .metadata()
+        let meta = fs::symlink_metadata(entry.path())
             .map_err(|e| Error::msg(format!("walkdir metadata: {e}")))?;
         let m = read_meta(&meta, entry.path())?;
-        insert_leaf(root, &name, make_leaf_from_ftype(&meta, m, &entry)?);
+        insert_leaf(root, &name, make_leaf(&meta, m, entry.path())?);
     }
     Ok(())
 }
@@ -424,53 +423,6 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
             meta: m,
             children: BTreeMap::new(),
         })
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let major = (meta.rdev() >> 8) as u32;
-            let minor = (meta.rdev() & 0xff) as u32;
-            let dt = if ft.is_block_device() {
-                FileType::BlockDevice
-            } else if ft.is_char_device() {
-                FileType::CharDevice
-            } else {
-                return Ok(TreeNode::Fifo { meta: m });
-            };
-            Ok(TreeNode::Device {
-                meta: m,
-                dev_type: dt,
-                major,
-                minor,
-            })
-        }
-        #[cfg(not(unix))]
-        Ok(TreeNode::Fifo { meta: m })
-    }
-}
-
-/// Build a leaf [`TreeNode`] from a walkdir entry whose file type is known
-/// through the directory entry (so symlinks are detected correctly).
-fn make_leaf_from_ftype(
-    meta: &fs::Metadata,
-    m: Meta,
-    entry: &walkdir::DirEntry,
-) -> Result<TreeNode> {
-    let ft = entry.file_type();
-    if ft.is_symlink() {
-        let target = fs::read_link(entry.path())?;
-        Ok(TreeNode::Symlink {
-            meta: m,
-            target: target.to_string_lossy().into_owned(),
-        })
-    } else if ft.is_dir() {
-        Ok(TreeNode::Dir {
-            meta: m,
-            children: BTreeMap::new(),
-        })
-    } else if ft.is_file() {
-        let content = fs::read(entry.path())?;
-        Ok(TreeNode::File { meta: m, content })
     } else {
         #[cfg(unix)]
         {
