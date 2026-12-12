@@ -214,7 +214,9 @@ dmVerity:
     );
     let config_path = dir.path().join("sysimage.config.yml");
     fs::write(&config_path, config).unwrap();
-    let error = build_from_file(&config_path).err().expect("invalid salt");
+    let Err(error) = build_from_file(&config_path) else {
+        panic!("expected invalid salt error");
+    };
     assert!(
         error
             .to_string()
