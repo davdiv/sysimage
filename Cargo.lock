@@ -1996,6 +1996,7 @@ dependencies = [
  "rust-fs-core",
  "rust-fs-erofs",
  "rust-fs-ext4",
+ "rustix",
  "schemars",
  "senc",
  "serde",
