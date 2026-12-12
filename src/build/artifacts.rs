@@ -93,29 +93,25 @@ fn build_erofs_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
     drop(resolved);
     eprintln!("  EROFS \"{name}\": building image ...");
 
-    let output_file = ctx.create_temp_file();
-    let mut image = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&output_file)?;
+    let salt_bytes = hex::decode(&dm_verity.salt)
+        .map_err(|e| Error::msg(format!("invalid dm-verity salt: {e}")))?;
+    let mut image = tempfile::NamedTempFile::new_in(&ctx.build_temp_directory)?;
     let size = stream_erofs_image(
         root,
         erofs.block_size,
         erofs.timestamp,
         lz4_options(erofs.block_size),
-        &mut image,
+        image.as_file_mut(),
     )?;
 
-    let salt_bytes = hex::decode(&dm_verity.salt)
-        .map_err(|e| Error::msg(format!("invalid dm-verity salt: {e}")))?;
     let (uuid_str, res) = finish_erofs_artifact(
-        &mut image,
+        image.as_file_mut(),
         size,
         dm_verity.data_block_size,
         dm_verity.hash_block_size,
         &salt_bytes,
     )?;
+    let (_, output_file) = image.keep().map_err(|err| err.error)?;
     ctx.set_verity(
         name,
         crate::build::VerityMetadata {
