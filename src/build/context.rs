@@ -258,8 +258,8 @@ impl BuildContext {
     ///   when that name was not supplied (no error).
     /// - `in:<source>#<descent>` → a [`ResolvedInput::File`] (a single file
     ///   streamed on demand from inside the nested image) or a
-    ///   [`ResolvedInput::Tree`] (a directory tree walked in-memory). No
-    ///   intermediate layer is extracted to disk.
+    ///   [`ResolvedInput::Tree`] (a directory tree). Descent scratch files
+    ///   are created inside the build's temporary directory.
     pub fn resolve_input(&self, input: &str) -> Result<ResolvedInput> {
         let replaced = self.replace_vars(input);
         if let Some(rest) = replaced.strip_prefix("in:") {
@@ -271,7 +271,12 @@ impl BuildContext {
                 .ok_or_else(|| Error::msg(format!("`in:` input missing `#descent`: {input}")))?;
             let source_path = self.resolve_input_path_raw(source)?;
             let steps = crate::input::descent::parse_descent(descent)?;
-            return crate::input::descent::descend(&source_path, &steps, &self.build_keys);
+            return crate::input::descent::descend_with_temp_directory(
+                &source_path,
+                &steps,
+                &self.build_keys,
+                Some(&self.build_temp_directory),
+            );
         }
         Ok(ResolvedInput::Path(self.resolve_input_path_raw(&replaced)?))
     }
