@@ -180,6 +180,52 @@ dmVerity:
 }
 
 #[test]
+fn removes_staged_erofs_when_verity_fails() {
+    let dir = TempDir::new();
+    let rootfs = dir.path().join("rootfs");
+    make_rootfs(&rootfs);
+    let output = dir.path().join("output");
+    let temp = dir.path().join("temp");
+    let config = format!(
+        r#"
+name: failed-erofs
+version: "1"
+arch: x86_64
+input: {rootfs}
+outputDirectory: {output}
+tempDirectory: {temp}
+build:
+  erofs:
+    rootfs:
+      input:
+        - destination: ""
+          input: "."
+disk:
+  boot:
+    type: image
+    input: build:erofs:rootfs
+dmVerity:
+  salt: "{salt}"
+"#,
+        rootfs = rootfs.display(),
+        output = output.display(),
+        temp = temp.display(),
+        salt = "ab".repeat(257),
+    );
+    let config_path = dir.path().join("sysimage.config.yml");
+    fs::write(&config_path, config).unwrap();
+    let error = build_from_file(&config_path).err().expect("invalid salt");
+    assert!(
+        error
+            .to_string()
+            .contains("verity salt longer than 256 bytes"),
+        "{error}"
+    );
+    let build_dir = fs::read_dir(temp).unwrap().next().unwrap().unwrap().path();
+    assert!(fs::read_dir(build_dir).unwrap().next().is_none());
+}
+
+#[test]
 fn builds_manifest_with_mbr_disk() {
     let workdir = TempDir::new();
     let rootfs = workdir.path().join("rootfs");
