@@ -1682,6 +1682,9 @@ mod tests {
         let mut header = tar::Header::new_ustar();
         header.set_mode(0o644);
         header.set_size(3);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
         builder
             .append_data(&mut header, "file", &b"abc"[..])
             .unwrap();
