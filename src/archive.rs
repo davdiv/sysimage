@@ -461,11 +461,7 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
             target: target.to_string_lossy().into_owned(),
         })
     } else if ft.is_file() {
-        let path = source.to_owned();
-        let content = FileSource::Reader {
-            size: meta.len(),
-            open: Arc::new(move || Ok(Box::new(fs::File::open(&path)?))),
-        };
+        let content = local_file_source(source, meta.len())?;
         Ok(TreeNode::File { meta: m, content })
     } else if ft.is_dir() {
         Ok(TreeNode::Dir {
@@ -495,6 +491,33 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
         #[cfg(not(unix))]
         Ok(TreeNode::Fifo { meta: m })
     }
+}
+
+fn local_file_source(path: &Path, size: u64) -> Result<FileSource> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{self, Seek};
+
+        const SYSFS_MAGIC: rustix::fs::FsWord = 0x6265_6572;
+        let fs_type = rustix::fs::statfs(path).map_err(io::Error::from)?.f_type;
+        if matches!(fs_type, rustix::fs::PROC_SUPER_MAGIC | SYSFS_MAGIC) {
+            let mut spool = tempfile::NamedTempFile::new()?;
+            let size = io::copy(&mut fs::File::open(path)?, &mut spool)?;
+            return Ok(FileSource::Reader {
+                size,
+                open: Arc::new(move || {
+                    let mut file = spool.reopen()?;
+                    file.rewind()?;
+                    Ok(Box::new(file))
+                }),
+            });
+        }
+    }
+    let path = path.to_owned();
+    Ok(FileSource::Reader {
+        size,
+        open: Arc::new(move || Ok(Box::new(fs::File::open(&path)?))),
+    })
 }
 
 /// Insert a regular file (mode 0644, root-owned) at `path` relative to the
