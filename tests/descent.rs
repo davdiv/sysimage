@@ -139,7 +139,7 @@ fn descent_into_erofs_file_and_tree() {
         sysimage::archive::TreeNode::Dir { children, .. } => children.get("os-release"),
         _ => None,
     }) {
-        Some(sysimage::archive::TreeNode::File { content, .. }) => content,
+        Some(sysimage::archive::TreeNode::File { content, .. }) => content.read_bytes().unwrap(),
         _ => panic!("`pulled/etc/os-release` must be a file"),
     };
     assert_eq!(os_release, b"ID=descent\nVERSION_ID=1\n");
@@ -505,7 +505,7 @@ fn descend_tree(src: &Path, chain: &str, prefix: &str) -> sysimage::archive::Tre
 
 /// Look up `path` (slash-separated, relative to the collection prefix) within a
 /// collected tree root and return the file content if it is a file.
-fn tree_file<'a>(root: &'a sysimage::archive::TreeNode, prefix: &str, path: &str) -> &'a [u8] {
+fn tree_file(root: &sysimage::archive::TreeNode, prefix: &str, path: &str) -> Vec<u8> {
     let mut cur = root;
     for part in prefix.split('/').chain(path.split('/')) {
         if part.is_empty() {
@@ -519,7 +519,7 @@ fn tree_file<'a>(root: &'a sysimage::archive::TreeNode, prefix: &str, path: &str
         };
     }
     match cur {
-        sysimage::archive::TreeNode::File { content, .. } => content,
+        sysimage::archive::TreeNode::File { content, .. } => content.read_bytes().unwrap(),
         _ => panic!("`{prefix}/{path}` is not a file"),
     }
 }
@@ -609,7 +609,7 @@ fn descent_single_file_carries_xattrs_into_erofs() {
                     mtime: 0,
                     xattrs: vec![(b"security.capability".to_vec(), cap.clone())],
                 },
-                content: b"ELF".to_vec(),
+                content: sysimage::archive::FileSource::Bytes(b"ELF".to_vec()),
             },
         )]),
     };
