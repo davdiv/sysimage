@@ -214,9 +214,11 @@ fn preserves_security_capability_xattr() {
             "newuidmap".to_string(),
             TreeNode::File {
                 meta: file_meta,
-                content: (0..40_000u32)
-                    .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
-                    .collect::<Vec<u8>>(),
+                content: sysimage::archive::FileSource::Bytes(
+                    (0..40_000u32)
+                        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+                        .collect(),
+                ),
             },
         )]),
     };
