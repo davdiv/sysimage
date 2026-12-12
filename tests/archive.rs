@@ -77,6 +77,36 @@ fn cpio_round_trip() {
     assert!(!found.contains_key("link"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tar_uses_procfs_content_length() {
+    let dir = TempDir::new();
+    let path = Path::new("/proc/version");
+    let expected = fs::read(path).unwrap();
+    assert_ne!(fs::metadata(path).unwrap().len(), expected.len() as u64);
+    let files = resolve_files_set_paths(
+        &vec![ConfigFileEntry {
+            destination: "version".into(),
+            input: path.to_string_lossy().into_owned(),
+            include_pattern: None,
+            exclude_patterns: None,
+        }],
+        dir.path(),
+    )
+    .unwrap();
+    let out = dir.path().join("proc.tar.zst");
+    build_archive(&files, ArchiveFormat::Tar, &out, 3).unwrap();
+    let decoded = zstd::Decoder::new(fs::File::open(out).unwrap()).unwrap();
+    let mut archive = tar::Archive::new(decoded);
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    let mut content = Vec::new();
+    entry.read_to_end(&mut content).unwrap();
+    assert_eq!(entry.size(), expected.len() as u64);
+    assert_eq!(content, expected);
+    assert!(entries.next().is_none());
+}
+
 #[test]
 fn tar_round_trip() {
     let dir = TempDir::new();

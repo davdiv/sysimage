@@ -1,8 +1,7 @@
 //! Nested-image descent.
 //!
 //! Lets one `sysimage build` reference files *deep inside* a block image or
-//! archive produced by another build (or by the same build), without ever
-//! extracting the intermediate layers to disk.
+//! archive produced by another build (or by the same build).
 //!
 //! A descent URL has the form:
 //!
@@ -39,16 +38,16 @@
 //!
 //! - If the resolved inode is a **regular file**, the bytes are exposed as a
 //!   [`VirtualFile`] (streamed once, on demand, into the content-addressed
-//!   output — no extraction). When the FS step is *not* the last step, the
-//!   file is instead wrapped back into a block device ([`FsFileDev`]) so the
+//!   output). When the FS step is *not* the last step, the
+//!   file is instead wrapped back into a block device so the
 //!   descent can continue into an image nested inside a filesystem — depth is
 //!   unlimited.
 //! - If the resolved inode is a **directory**, it must be the last step and
 //!   yields a [`VirtualTree`] (walked in-memory into a [`TreeNode`]).
 //!
 //! The `cpio:`/`tar:` steps behave the same way but operate on archive
-//! formats rather than block filesystems: the archive is parsed in memory
-//! into a [`TreeNode`] and the path is resolved within it. Compression is
+//! formats rather than block filesystems: their metadata is parsed into a
+//! [`TreeNode`] and file data can be spooled to disk. Compression is
 //! not part of the step type — a `cpio:`/`tar:` source whose first bytes are
 //! the zstd magic is decoded transparently, so a `build:cpio:`/`build:tar:`
 //! artifact (which sysimage always zstd-compresses) can be descended into
@@ -58,15 +57,15 @@
 //! [`VirtualFile`] (useful for referencing a whole decrypted partition or raw
 //! partition as an image input).
 //!
-//! Nothing is extracted: every layer is a thin, on-demand reader stacked over
-//! the previous one. Only the final leaf bytes are ever materialized (once,
-//! into the content-addressed output), exactly like any other build input.
+//! Block-backed layers are read on demand. FAT and archive payloads can be
+//! spooled to anonymous temporary files when random access is needed.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fs_core::BlockRead as CoreBlockRead;
 use fs_erofs as erofs;
@@ -75,7 +74,8 @@ use fs_ext4::block_io::BlockDevice;
 use fs_ext4::error::Error as Ext4Error;
 use fs_ext4::inode::Inode as Ext4Inode;
 
-use crate::archive::{Meta, TreeNode};
+use crate::archive::{FileSource, Meta, TreeNode};
+use crate::blockfile::BlockFile;
 use crate::error::{Error, Result};
 use crate::install::{GPT_SECTOR_SIZE, MBR_SECTOR_SIZE, gpt_name_string};
 
@@ -251,37 +251,37 @@ fn io_err(e: Ext4Error) -> io::Error {
     io::Error::other(format!("{e}"))
 }
 
-/// An in-memory byte buffer exposed as a block device. Used when a descent
-/// step resolves to a regular file inside an archive or FAT filesystem and the
-/// chain continues into an image nested inside that file. The content is held
-/// in an `Arc<[u8]>` so the same buffer can back both a nested `Dev` and a
-/// terminal [`VirtualFile`] without copying.
-struct VecDev {
-    data: Arc<[u8]>,
+struct ReaderDev {
+    reader: Mutex<Box<dyn ReadSeek>>,
+    size: u64,
 }
 
-impl BlockDevice for VecDev {
+impl BlockDevice for ReaderDev {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::error::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
-        match offset.checked_add(buf.len() as u64) {
-            Some(e) if e <= self.data.len() as u64 => {
-                buf.copy_from_slice(&self.data[offset as usize..e as usize]);
-                Ok(())
-            }
-            _ => Err(Ext4Error::OutOfBounds),
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(Ext4Error::OutOfBounds);
         }
+        let mut reader = self.reader.lock().unwrap();
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(Ext4Error::Io)?;
+        reader.read_exact(buf).map_err(Ext4Error::Io)
     }
     fn size_bytes(&self) -> u64 {
-        self.data.len() as u64
+        self.size
     }
 }
 
-/// Resolve a path within an in-memory [`TreeNode`], producing a descent
+/// Resolve a path within a [`TreeNode`], producing a descent
 /// intermediate. A directory becomes a terminal [`VirtualTree::Tree`]; a
 /// regular file (or a symlink, whose bytes are its target — matching the
-/// erofs/ext4 behaviour) becomes a [`VecDev`] block device so the chain can
+/// erofs/ext4 behaviour) becomes a block device so the chain can
 /// either end on it or keep descending.
 fn tree_resolve(root: &TreeNode, path: &str, kind: &str) -> Result<FsResolve> {
     let node = tree_node_at(root, path, kind)?;
@@ -290,14 +290,16 @@ fn tree_resolve(root: &TreeNode, path: &str, kind: &str) -> Result<FsResolve> {
             root: Box::new(node.clone()),
         })),
         TreeNode::File { meta, content } => Ok(FsResolve::File(FileView {
-            dev: Arc::new(VecDev {
-                data: Arc::from(content.as_slice()),
+            dev: Arc::new(ReaderDev {
+                reader: Mutex::new(content.clone().into_reader()?),
+                size: content.len(),
             }),
             meta: Some(meta.clone()),
         })),
         TreeNode::Symlink { meta, target } => Ok(FsResolve::File(FileView {
-            dev: Arc::new(VecDev {
-                data: Arc::from(target.as_bytes()),
+            dev: Arc::new(ReaderDev {
+                reader: Mutex::new(Box::new(io::Cursor::new(target.as_bytes().to_vec()))),
+                size: target.len() as u64,
             }),
             meta: Some(meta.clone()),
         })),
@@ -408,8 +410,8 @@ fn walk_tree_node(
 
 /// `Read + Seek` fused into a single object trait so a [`VirtualFile`] can hand
 /// out fresh readers without growing the return type.
-pub trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek + ?Sized> ReadSeek for T {}
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send + ?Sized> ReadSeek for T {}
 
 /// A lazily-read regular file exposed by a descent. `open` produces a fresh
 /// `Read + Seek` over the file's bytes; the bytes are streamed on demand and
@@ -419,7 +421,16 @@ pub struct VirtualFile {
     /// Metadata from the containing filesystem/archive (mode, ownership,
     /// mtime and xattrs). `None` for raw device views, which have no inode.
     pub meta: Option<Meta>,
-    pub open: Box<dyn Fn() -> Result<Box<dyn ReadSeek>> + Send + Sync>,
+    pub open: Arc<dyn Fn() -> Result<Box<dyn ReadSeek>> + Send + Sync>,
+}
+
+impl VirtualFile {
+    pub(crate) fn source(&self) -> FileSource {
+        FileSource::Reader {
+            size: self.size,
+            open: self.open.clone(),
+        }
+    }
 }
 
 /// A directory tree exposed by a terminal filesystem step, walked in-memory
@@ -433,8 +444,7 @@ pub enum VirtualTree {
         fs: Arc<ext4::Filesystem>,
         root_ino: u32,
     },
-    /// An already-materialized in-memory tree (FAT/cpio/tar descent). The root
-    /// is the resolved directory node.
+    /// A metadata tree (FAT/cpio/tar descent) rooted at the resolved directory.
     Tree { root: Box<TreeNode> },
 }
 
@@ -520,7 +530,40 @@ fn virtual_file(dev: Dev, meta: Option<Meta>) -> VirtualFile {
     VirtualFile {
         size,
         meta,
-        open: Box::new(move || Ok(Box::new(DevReader::new(dev.clone())))),
+        open: Arc::new(move || Ok(Box::new(DevReader::new(dev.clone())))),
+    }
+}
+
+fn file_source(dev: Dev) -> FileSource {
+    virtual_file(dev, None).source()
+}
+
+struct Spool {
+    writer: File,
+    dev: Dev,
+    offset: u64,
+}
+
+impl Spool {
+    fn new(temp_directory: Option<&Path>) -> Result<Self> {
+        let writer = match temp_directory {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        let dev = Arc::new(BlockFile::from_file(writer.try_clone()?, 0, u64::MAX));
+        Ok(Self {
+            writer,
+            dev,
+            offset: 0,
+        })
+    }
+
+    fn append(&mut self, copy: impl FnOnce(&mut File) -> Result<u64>) -> Result<Dev> {
+        self.writer.seek(SeekFrom::Start(self.offset))?;
+        let size = copy(&mut self.writer)?;
+        let region = sub_region(self.dev.clone(), self.offset, size);
+        self.offset += size;
+        Ok(region)
     }
 }
 
@@ -592,6 +635,15 @@ pub fn descend(
     steps: &[DescentStep],
     keys: &BTreeMap<String, Vec<u8>>,
 ) -> Result<ResolvedInput> {
+    descend_with_temp_directory(source, steps, keys, None)
+}
+
+pub(crate) fn descend_with_temp_directory(
+    source: &Path,
+    steps: &[DescentStep],
+    keys: &BTreeMap<String, Vec<u8>>,
+    temp_directory: Option<&Path>,
+) -> Result<ResolvedInput> {
     let meta = std::fs::metadata(source)
         .map_err(|e| Error::msg(format!("Cannot stat descent source {source:?}: {e}")))?;
     if meta.is_dir() {
@@ -644,7 +696,7 @@ pub fn descend(
                     return Ok(ResolvedInput::Tree(tree));
                 }
             },
-            DescentStep::Fat(path) => match fat_resolve(dev, path)? {
+            DescentStep::Fat(path) => match fat_resolve(dev, path, temp_directory)? {
                 FsResolve::File(file) => {
                     if is_last {
                         return Ok(ResolvedInput::File(virtual_file(file.dev, file.meta)));
@@ -660,38 +712,42 @@ pub fn descend(
                     return Ok(ResolvedInput::Tree(tree));
                 }
             },
-            DescentStep::Cpio(path) => match archive_resolve(dev, path, ArchiveKind::Cpio)? {
-                FsResolve::File(file) => {
-                    if is_last {
-                        return Ok(ResolvedInput::File(virtual_file(file.dev, file.meta)));
+            DescentStep::Cpio(path) => {
+                match archive_resolve(dev, path, ArchiveKind::Cpio, temp_directory)? {
+                    FsResolve::File(file) => {
+                        if is_last {
+                            return Ok(ResolvedInput::File(virtual_file(file.dev, file.meta)));
+                        }
+                        dev = file.dev;
                     }
-                    dev = file.dev;
-                }
-                FsResolve::Tree(tree) => {
-                    if !is_last {
-                        return Err(Error::msg(format!(
-                            "cpio:{path}: a directory must be the last step of a descent"
-                        )));
+                    FsResolve::Tree(tree) => {
+                        if !is_last {
+                            return Err(Error::msg(format!(
+                                "cpio:{path}: a directory must be the last step of a descent"
+                            )));
+                        }
+                        return Ok(ResolvedInput::Tree(tree));
                     }
-                    return Ok(ResolvedInput::Tree(tree));
                 }
-            },
-            DescentStep::Tar(path) => match archive_resolve(dev, path, ArchiveKind::Tar)? {
-                FsResolve::File(file) => {
-                    if is_last {
-                        return Ok(ResolvedInput::File(virtual_file(file.dev, file.meta)));
+            }
+            DescentStep::Tar(path) => {
+                match archive_resolve(dev, path, ArchiveKind::Tar, temp_directory)? {
+                    FsResolve::File(file) => {
+                        if is_last {
+                            return Ok(ResolvedInput::File(virtual_file(file.dev, file.meta)));
+                        }
+                        dev = file.dev;
                     }
-                    dev = file.dev;
-                }
-                FsResolve::Tree(tree) => {
-                    if !is_last {
-                        return Err(Error::msg(format!(
-                            "tar:{path}: a directory must be the last step of a descent"
-                        )));
+                    FsResolve::Tree(tree) => {
+                        if !is_last {
+                            return Err(Error::msg(format!(
+                                "tar:{path}: a directory must be the last step of a descent"
+                            )));
+                        }
+                        return Ok(ResolvedInput::Tree(tree));
                     }
-                    return Ok(ResolvedInput::Tree(tree));
                 }
-            },
+            }
         }
     }
     // The chain ended on a block step: expose the raw sub-region as a file.
@@ -914,8 +970,8 @@ fn ext4_resolve(dev: Dev, path: &str) -> Result<FsResolve> {
 // FAT step
 // ---------------------------------------------------------------------------
 
-fn fat_resolve(dev: Dev, path: &str) -> Result<FsResolve> {
-    use hadris_fat::sync::{FatVolume, FatVolumeReadExt};
+fn fat_resolve(dev: Dev, path: &str, temp_directory: Option<&Path>) -> Result<FsResolve> {
+    use hadris_fat::sync::FatVolume;
 
     let volume =
         FatVolume::open(DevCursor::new(dev)).map_err(|e| Error::msg(format!("fat: {e}")))?;
@@ -928,7 +984,7 @@ fn fat_resolve(dev: Dev, path: &str) -> Result<FsResolve> {
     match final_name {
         None => {
             // The path resolves to a directory itself.
-            let tree = fat_dir_to_tree(&volume, &dir)?;
+            let tree = fat_dir_to_tree(&volume, &dir, &mut Spool::new(temp_directory)?)?;
             Ok(FsResolve::Tree(VirtualTree::Tree {
                 root: Box::new(tree),
             }))
@@ -942,28 +998,14 @@ fn fat_resolve(dev: Dev, path: &str) -> Result<FsResolve> {
                 let sub = dir
                     .open_entry(&entry)
                     .map_err(|e| Error::msg(format!("fat:{path}: {e}")))?;
-                let tree = fat_dir_to_tree(&volume, &sub)?;
+                let tree = fat_dir_to_tree(&volume, &sub, &mut Spool::new(temp_directory)?)?;
                 Ok(FsResolve::Tree(VirtualTree::Tree {
                     root: Box::new(tree),
                 }))
             } else {
                 // Regular file. FAT has no symlinks.
-                let size = entry.len();
-                let content = volume
-                    .read_file(&entry)
-                    .map_err(|e| Error::msg(format!("fat:{path}: {e}")))?
-                    .read_to_vec()
-                    .map_err(|e| Error::msg(format!("fat:{path}: {e}")))?;
-                if content.len() as u64 != size {
-                    return Err(Error::msg(format!(
-                        "fat:{path}: short read ({} of {size} bytes)",
-                        content.len()
-                    )));
-                }
                 Ok(FsResolve::File(FileView {
-                    dev: Arc::new(VecDev {
-                        data: Arc::from(content.as_slice()),
-                    }),
+                    dev: spool_fat_file(&volume, &entry, &mut Spool::new(temp_directory)?)?,
                     meta: Some(meta_from_inode(0o644, 0, 0, 0, Vec::new())),
                 }))
             }
@@ -1000,12 +1042,46 @@ fn fat_navigate<'a>(
     Ok((dir, Some(last.clone())))
 }
 
-/// Recursively materialize a FAT directory into a [`TreeNode`].
+fn spool_fat_file(
+    volume: &hadris_fat::sync::FatVolume<DevCursor>,
+    entry: &hadris_fat::sync::FileEntry,
+    spool: &mut Spool,
+) -> Result<Dev> {
+    use hadris_fat::sync::FatVolumeReadExt;
+
+    let mut reader = volume
+        .read_file(entry)
+        .map_err(|e| Error::msg(format!("fat: {e}")))?;
+    spool.append(|out| {
+        let mut buf = [0; 64 * 1024];
+        let mut size = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| Error::msg(format!("fat: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        if size != entry.len() {
+            return Err(Error::msg(format!(
+                "fat: short read ({size} of {} bytes)",
+                entry.len()
+            )));
+        }
+        Ok(size)
+    })
+}
+
+/// Collect a FAT directory's metadata and spool its regular files.
 fn fat_dir_to_tree(
     volume: &Rc<hadris_fat::sync::FatVolume<DevCursor>>,
     dir: &hadris_fat::sync::FatDir<'_, DevCursor>,
+    spool: &mut Spool,
 ) -> Result<TreeNode> {
-    use hadris_fat::sync::{DirectoryEntry, FatVolumeReadExt};
+    use hadris_fat::sync::DirectoryEntry;
 
     let mut node = TreeNode::Dir {
         meta: meta_from_inode(0o040755, 0, 0, 0, Vec::new()),
@@ -1023,14 +1099,10 @@ fn fat_dir_to_tree(
             let sub = dir
                 .open_entry(&entry)
                 .map_err(|e| Error::msg(format!("fat: open_dir \"{name}\": {e}")))?;
-            let child = fat_dir_to_tree(volume, &sub)?;
+            let child = fat_dir_to_tree(volume, &sub, spool)?;
             insert_tree_child(&mut node, &name, child);
         } else {
-            let content = volume
-                .read_file(&entry)
-                .map_err(|e| Error::msg(format!("fat: read_file \"{name}\": {e}")))?
-                .read_to_vec()
-                .map_err(|e| Error::msg(format!("fat: read_file \"{name}\": {e}")))?;
+            let content = file_source(spool_fat_file(volume, &entry, spool)?);
             let file = TreeNode::File {
                 meta: meta_from_inode(0o100644, 0, 0, 0, Vec::new()),
                 content,
@@ -1067,41 +1139,54 @@ impl ArchiveKind {
     }
 }
 
-fn archive_resolve(dev: Dev, path: &str, kind: ArchiveKind) -> Result<FsResolve> {
-    let stream = archive_stream(&dev, kind)?;
+fn archive_resolve(
+    dev: Dev,
+    path: &str,
+    kind: ArchiveKind,
+    temp_directory: Option<&Path>,
+) -> Result<FsResolve> {
+    let mut magic = [0; 4];
+    dev.read_at(0, &mut magic)
+        .map_err(|e| Error::msg(format!("{}: {e}", kind.name())))?;
+    let compressed = magic == [0x28, 0xB5, 0x2F, 0xFD];
     let root = match kind {
-        ArchiveKind::Cpio => cpio_to_tree(stream)?,
-        ArchiveKind::Tar => tar_to_tree(stream)?,
+        ArchiveKind::Cpio => {
+            let dev = if compressed {
+                let mut stream = archive_decoder(dev, kind)?;
+                Spool::new(temp_directory)?.append(|out| Ok(io::copy(&mut stream, out)?))?
+            } else {
+                dev
+            };
+            cpio_to_tree(dev)?
+        }
+        ArchiveKind::Tar => {
+            let stream: Box<dyn Read> = if compressed {
+                Box::new(archive_decoder(dev, kind)?)
+            } else {
+                Box::new(BufReader::new(DevCursor::new(dev)))
+            };
+            tar_to_tree(stream, &mut Spool::new(temp_directory)?)?
+        }
     };
     tree_resolve(&root, path, kind.name())
 }
 
-/// Build a `Box<dyn Read>` over the archive, decoding zstd transparently when
-/// the first bytes are the zstd magic. This is content-format detection (not
-/// step-type auto-detection): the chain still carries an explicit `cpio:` /
-/// `tar:` tag, and sysimage's `build:cpio:`/`build:tar:` artifacts are always
-/// zstd-compressed, so descending into them works out of the box.
-fn archive_stream(dev: &Dev, kind: ArchiveKind) -> Result<Box<dyn Read>> {
-    let mut magic = [0u8; 4];
-    dev.read_at(0, &mut magic)
-        .map_err(|e| Error::msg(format!("{}: {e}", kind.name())))?;
-    if magic == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = zstd::Decoder::new(DevCursor::new(dev.clone()))
-            .map_err(|e| Error::msg(format!("{}: zstd: {e}", kind.name())))?;
-        Ok(Box::new(dec))
-    } else {
-        Ok(Box::new(DevCursor::new(dev.clone())))
-    }
+fn archive_decoder(
+    dev: Dev,
+    kind: ArchiveKind,
+) -> Result<zstd::Decoder<'static, BufReader<DevCursor>>> {
+    zstd::Decoder::new(DevCursor::new(dev))
+        .map_err(|e| Error::msg(format!("{}: zstd: {e}", kind.name())))
 }
 
-fn cpio_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
+fn cpio_to_tree(dev: Dev) -> Result<TreeNode> {
     use hadris_cpio::{CpioArchiveReader, FileType};
 
     let mut root = TreeNode::Dir {
         meta: meta_from_inode(0o040755, 0, 0, 0, Vec::new()),
         children: BTreeMap::new(),
     };
-    let mut cr = CpioArchiveReader::new(reader);
+    let mut cr = CpioArchiveReader::new(BufReader::new(DevCursor::new(dev.clone())));
     while let Some(entry) = cr
         .next_entry_alloc()
         .map_err(|e| Error::msg(format!("cpio: {e}")))?
@@ -1121,9 +1206,17 @@ fn cpio_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
         };
         let h = entry.header();
         let meta = meta_from_inode(h.mode, h.uid, h.gid, h.mtime, Vec::new());
-        let data = cr
-            .read_entry_data_alloc(&entry)
-            .map_err(|e| Error::msg(format!("cpio: {e}")))?;
+        let offset = cr.offset();
+        let target = if entry.file_type() == FileType::Symlink {
+            let data = cr
+                .read_entry_data_alloc(&entry)
+                .map_err(|e| Error::msg(format!("cpio: {e}")))?;
+            String::from_utf8(data).map_err(|e| Error::msg(format!("cpio: symlink target: {e}")))?
+        } else {
+            cr.skip_entry_data_owned(&entry)
+                .map_err(|e| Error::msg(format!("cpio: {e}")))?;
+            String::new()
+        };
         match entry.file_type() {
             FileType::Directory => {
                 crate::archive::insert_leaf(
@@ -1136,8 +1229,6 @@ fn cpio_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
                 );
             }
             FileType::Symlink => {
-                let target = String::from_utf8(data)
-                    .map_err(|e| Error::msg(format!("cpio: symlink target: {e}")))?;
                 crate::archive::insert_leaf(&mut root, &path, TreeNode::Symlink { meta, target });
             }
             FileType::Regular => {
@@ -1146,7 +1237,11 @@ fn cpio_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
                     &path,
                     TreeNode::File {
                         meta,
-                        content: data,
+                        content: file_source(sub_region(
+                            dev.clone(),
+                            offset,
+                            u64::from(entry.file_size()),
+                        )),
                     },
                 );
             }
@@ -1168,7 +1263,7 @@ fn cpio_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
     Ok(root)
 }
 
-fn tar_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
+fn tar_to_tree(reader: Box<dyn Read>, spool: &mut Spool) -> Result<TreeNode> {
     use hadris_cpio::FileType;
 
     let mut root = TreeNode::Dir {
@@ -1215,16 +1310,13 @@ fn tar_to_tree(reader: Box<dyn Read>) -> Result<TreeNode> {
                 );
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
-                let mut data = Vec::new();
-                entry
-                    .read_to_end(&mut data)
-                    .map_err(|e| Error::msg(format!("tar: {e}")))?;
+                let dev = spool.append(|out| Ok(io::copy(&mut entry, out)?))?;
                 crate::archive::insert_leaf(
                     &mut root,
                     &path,
                     TreeNode::File {
                         meta,
-                        content: data,
+                        content: file_source(dev),
                     },
                 );
             }
@@ -1406,11 +1498,12 @@ fn walk_erofs(
             if !crate::archive::is_included(&child_rel, includes) {
                 continue;
             }
-            let mut content = vec![0u8; inode.size as usize];
-            if !content.is_empty() {
-                fs.read_file(&inode, 0, &mut content)
-                    .map_err(|err| Error::msg(format!("erofs: read_file: {err}")))?;
-            }
+            let size = inode.size;
+            let content = file_source(Arc::new(FsFileDev::Erofs {
+                fs: fs.clone(),
+                inode,
+                size,
+            }));
             crate::archive::insert_leaf(root, &dest, TreeNode::File { meta, content });
         }
         // Other types (devices, fifos, sockets) are skipped — they cannot be
@@ -1539,19 +1632,14 @@ fn walk_ext4(
                 if !crate::archive::is_included(&child_rel, includes) {
                     continue;
                 }
-                let mut content = vec![0u8; inode.size as usize];
-                if !content.is_empty() {
-                    ext4::file_io::read_with_raw_verified(
-                        fs,
-                        &inode,
-                        &raw,
-                        e.inode,
-                        0,
-                        inode.size,
-                        &mut content,
-                    )
-                    .map_err(|err| Error::msg(format!("ext4: read_file: {err}")))?;
-                }
+                let size = inode.size;
+                let content = file_source(Arc::new(FsFileDev::Ext4 {
+                    fs: fs.clone(),
+                    inode,
+                    raw,
+                    ino: e.inode,
+                    size,
+                }));
                 crate::archive::insert_leaf(root, &dest, TreeNode::File { meta, content });
             }
             DirEntryType::Symlink => {
@@ -1580,4 +1668,44 @@ fn walk_ext4(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descent_spool_uses_supplied_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("source.tar");
+        let mut builder = tar::Builder::new(File::create(&archive).unwrap());
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(3);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, "file", &b"abc"[..])
+            .unwrap();
+        builder.finish().unwrap();
+
+        let steps = parse_descent("tar:/file").unwrap();
+        let keys = BTreeMap::new();
+        let missing = temp.path().join("scratch");
+        assert!(matches!(
+            descend_with_temp_directory(&archive, &steps, &keys, Some(&missing)),
+            Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound
+        ));
+        std::fs::create_dir(&missing).unwrap();
+        let ResolvedInput::File(file) =
+            descend_with_temp_directory(&archive, &steps, &keys, Some(&missing)).unwrap()
+        else {
+            panic!("expected file");
+        };
+        let mut contents = Vec::new();
+        (file.open)().unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"abc");
+        assert!(std::fs::read_dir(missing).unwrap().next().is_none());
+    }
 }
