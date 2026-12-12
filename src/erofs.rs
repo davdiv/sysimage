@@ -7,10 +7,12 @@
 //! checksum entirely in process.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 pub use fs_erofs::mkfs::XattrSpec;
 use fs_erofs::mkfs::{
-    CompressedAlgo, CompressedFileSpec, CompressedIndexFormat, Node, NodeMeta, build_image,
+    BuildOptions, CompressedAlgo, CompressedFileSpec, CompressedIndexFormat, Compression, Content,
+    Node, NodeMeta, build_image, build_image_to,
 };
 
 use crate::archive::{Meta, TreeNode};
@@ -79,38 +81,87 @@ pub fn build_erofs_image_owned(
     compression: ErofsCompression,
 ) -> Result<Vec<u8>> {
     let blkszbits = log2_block_size(block_size)?;
-    let root = tree_to_erofs(root, timestamp_ms, compression)?;
+    let root = tree_to_erofs(root, timestamp_ms, Some(compression))?;
     let image = build_image(root, blkszbits).map_err(map_erofs_err)?;
     Ok(image)
+}
+
+pub(crate) fn stream_erofs_image(
+    root: TreeNode,
+    block_size: u32,
+    timestamp_ms: u64,
+    options: BuildOptions,
+    sink: &mut (impl Write + Seek),
+) -> Result<u64> {
+    let blkszbits = log2_block_size(block_size)?;
+    let root = tree_to_erofs(root, timestamp_ms, None)?;
+    build_image_to(root, blkszbits, options, sink).map_err(map_erofs_err)
+}
+
+pub(crate) fn lz4_options(block_size: u32) -> BuildOptions {
+    BuildOptions {
+        compression: Some(Compression {
+            lz4hc_level: 9,
+            max_pcluster_bytes: block_size,
+        }),
+        threads: 1,
+        ..BuildOptions::default()
+    }
 }
 
 /// Patch the EROFS superblock UUID at offset `0x30` and recompute the CRC32C
 /// superblock checksum. Returns the formatted UUID string.
 pub fn erofs_set_uuid(image: &mut [u8], uuid: [u8; 16]) -> Result<String> {
-    let off = EROFS_SUPER_OFFSET;
-    if image.len() < off + 0x40 {
+    let sb = image.get_mut(EROFS_SUPER_OFFSET..).unwrap_or_default();
+    patch_uuid(sb, uuid)
+}
+
+pub(crate) fn erofs_set_uuid_at(
+    image: &mut (impl Read + Write + Seek),
+    uuid: [u8; 16],
+) -> Result<String> {
+    let off = EROFS_SUPER_OFFSET as u64;
+    image.seek(SeekFrom::Start(off))?;
+    let mut header = [0; 0x40];
+    image.read_exact(&mut header)?;
+    let mut sb = vec![0; superblock_crc_len(&header)?];
+    image.seek(SeekFrom::Start(off))?;
+    image.read_exact(&mut sb)?;
+    let uuid = patch_uuid(&mut sb, uuid)?;
+    image.seek(SeekFrom::Start(off))?;
+    image.write_all(&sb)?;
+    Ok(uuid)
+}
+
+fn superblock_crc_len(sb: &[u8]) -> Result<usize> {
+    if sb.len() < 0x40 {
         return Err(Error::msg("EROFS image too small for a superblock"));
     }
-    let magic = u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
+    let magic = u32::from_le_bytes(sb[..4].try_into().unwrap());
     if magic != EROFS_SUPER_MAGIC {
         return Err(Error::msg(format!(
             "Missing EROFS signature (got 0x{magic:08x})"
         )));
     }
-    let blkszbits = image[off + 0x0c];
+    let blkszbits = sb[0x0c];
+    if !(9..=16).contains(&blkszbits) {
+        return Err(Error::msg("invalid EROFS superblock block size"));
+    }
     let block_size = 1usize << blkszbits;
-    let crc_len = block_size - (off % block_size);
-    if image.len() < off + crc_len {
+    Ok(block_size - (EROFS_SUPER_OFFSET % block_size))
+}
+
+fn patch_uuid(sb: &mut [u8], uuid: [u8; 16]) -> Result<String> {
+    let crc_len = superblock_crc_len(sb)?;
+    if sb.len() < crc_len {
         return Err(Error::msg("EROFS image too small for the superblock block"));
     }
     // Zero the checksum field, set the UUID, then recompute.
-    image[off + 0x04..off + 0x08].copy_from_slice(&0u32.to_le_bytes());
-    image[off + 0x30..off + 0x40].copy_from_slice(&uuid);
-    let csum = crc32c::crc32c(&image[off..off + crc_len]) ^ 0xFFFF_FFFF;
-    image[off + 0x04..off + 0x08].copy_from_slice(&csum.to_le_bytes());
-    let mut uuid_arr = [0u8; 16];
-    uuid_arr.copy_from_slice(&image[off + 0x30..off + 0x40]);
-    Ok(crate::uuid::format_uuid(&uuid_arr))
+    sb[0x04..0x08].fill(0);
+    sb[0x30..0x40].copy_from_slice(&uuid);
+    let csum = crc32c::crc32c(&sb[..crc_len]) ^ 0xFFFF_FFFF;
+    sb[0x04..0x08].copy_from_slice(&csum.to_le_bytes());
+    Ok(crate::uuid::format_uuid(&uuid))
 }
 
 fn log2_block_size(block_size: u32) -> Result<u8> {
@@ -209,14 +260,18 @@ fn xattr_specs(meta: &Meta) -> Result<Vec<XattrSpec>> {
 /// The tree is consumed: each file's `Vec<u8>` is moved into the resulting
 /// node rather than cloned. This keeps peak memory close to one copy of the
 /// rootfs instead of two.
-fn tree_to_erofs(node: TreeNode, timestamp_ms: u64, compression: ErofsCompression) -> Result<Node> {
+fn tree_to_erofs(
+    node: TreeNode,
+    timestamp_ms: u64,
+    in_memory: Option<ErofsCompression>,
+) -> Result<Node<'static>> {
     match node {
         TreeNode::Dir { meta, children } => {
             let nm = node_meta(&meta, timestamp_ms);
             let xattrs = xattr_specs(&meta)?;
-            let mut entries: BTreeMap<String, Node> = BTreeMap::new();
+            let mut entries = BTreeMap::new();
             for (name, child) in children {
-                entries.insert(name, tree_to_erofs(child, timestamp_ms, compression)?);
+                entries.insert(name, tree_to_erofs(child, timestamp_ms, in_memory)?);
             }
             Ok(Node::Dir {
                 mode: node_mode(S_IFDIR, meta.perms),
@@ -228,13 +283,25 @@ fn tree_to_erofs(node: TreeNode, timestamp_ms: u64, compression: ErofsCompressio
         TreeNode::File { meta, content } => {
             let nm = node_meta(&meta, timestamp_ms);
             let xattrs = xattr_specs(&meta)?;
-            Ok(make_file_node(
-                node_mode(S_IFREG, meta.perms),
-                content,
-                nm,
-                xattrs,
-                compression,
-            ))
+            let mode = node_mode(S_IFREG, meta.perms);
+            if let Some(compression) = in_memory {
+                Ok(make_file_node(
+                    mode,
+                    content.into_bytes()?,
+                    nm,
+                    xattrs,
+                    compression,
+                ))
+            } else {
+                Ok(Node::StreamedFile {
+                    mode,
+                    content: Content::new(content.len(), move || {
+                        content.into_reader().map_err(std::io::Error::other)
+                    }),
+                    meta: nm,
+                    xattrs,
+                })
+            }
         }
         TreeNode::Symlink { meta, target } => {
             let nm = node_meta(&meta, timestamp_ms);
@@ -285,7 +352,7 @@ fn make_file_node(
     meta: NodeMeta,
     xattrs: Vec<XattrSpec>,
     compression: ErofsCompression,
-) -> Node {
+) -> Node<'static> {
     match compression.to_algo() {
         None => Node::File {
             mode,

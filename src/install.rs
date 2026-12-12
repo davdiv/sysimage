@@ -2650,7 +2650,7 @@ fn write_tree_entry(
         }
         crate::archive::TreeNode::File { content, .. } => {
             ensure_parent_dirs(sink, path)?;
-            sink.write_file(path, mode, content)?;
+            sink.write_file(path, mode, &content.read_bytes()?)?;
         }
         crate::archive::TreeNode::Symlink { target, .. } => {
             ensure_parent_dirs(sink, path)?;

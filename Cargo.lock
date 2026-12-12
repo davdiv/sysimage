@@ -86,6 +86,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "am-lz4-flex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e99a8b1acf1c1749062af7f82b410d72b36c15def030f7e2b6e3454f235aa57"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -680,6 +686,12 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
 ]
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "filetime"
@@ -1579,16 +1591,21 @@ dependencies = [
 
 [[package]]
 name = "rust-fs-core"
-version = "0.3.17"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c73c72ed61d0d97993e46d1e4e5df6cd6c21a4dc05085e3eb5887766e0a8e7fa"
+checksum = "a8d5109c3aff2e9fbeedd31aee4a10c618f38b9fc09a000b35c707a92b8c2aaf"
+dependencies = [
+ "serde",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "rust-fs-erofs"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57ede1329048caa6c36a2014c94bd0997a1365d0e50aff10f867f517e8560e27"
+checksum = "413e46f2bba6ada1cd12eb9b0cc0ae6bff5f338d405a668268a38db1ad1e7059"
 dependencies = [
+ "am-lz4-flex",
  "crc32c",
  "flate2",
  "lru",
@@ -1601,14 +1618,14 @@ dependencies = [
 [[package]]
 name = "rust-fs-ext4"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "935fd35ddcd26853677042ffff62084b65273cf978031e2905a081af094d97a0"
+source = "git+https://github.com/antimatter-studios/rust-fs-ext4?rev=8017ae7807b1adebdd8d01c857723985b1508bff#8017ae7807b1adebdd8d01c857723985b1508bff"
 dependencies = [
  "bitflags",
  "caseless",
  "crc32c",
  "js-sys",
  "rust-fs-core",
+ "serde",
  "unicode-normalization",
 ]
 
@@ -1986,6 +2003,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "tar",
+ "tempfile",
  "thiserror",
  "walkdir",
  "xattr",
@@ -2003,6 +2021,19 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

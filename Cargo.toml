@@ -54,13 +54,11 @@ hadris-cpio = "2.5.0"    # CPIO newc writer  (default features include std/sync/
 hadris-part = { version = "2.5.0", features = ["std", "write", "rand", "crc"] }
 # Filesystem drivers. The published packages are `rust-fs-*` (formerly
 # `am-fs-*`); their library crates keep the `fs_*` names used in the source.
-# `rust-fs-erofs` 0.5.1+ requires newer `rust-fs-core` lines while
-# `rust-fs-ext4` 0.8 still uses core 0.3; linking both core versions
-# duplicates the `fs_core_*` FFI symbols, so hold erofs on 0.5.0 until
-# ext4 catches up.
-rust-fs-erofs = "=0.5.0"
-rust-fs-ext4 = "0.8.0"
-rust-fs-core = "0.3.17"
+rust-fs-erofs = "0.7"
+# Switch to the crates.io rust-fs-ext4 release once it supports rust-fs-core 0.5.
+rust-fs-ext4 = { git = "https://github.com/antimatter-studios/rust-fs-ext4", rev = "8017ae7807b1adebdd8d01c857723985b1508bff" }
+rust-fs-core = "0.5"
+tempfile = "3"
 # LUKS2 (pure-Rust writer + reader; luks-core is used for read/decrypt interop)
 luks_core = { version = "0.2", package = "luks-core" }
 # Crypto primitives for the LUKS2 writer. luks-core (reader) still pins older
