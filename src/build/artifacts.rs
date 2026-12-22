@@ -10,7 +10,7 @@ use base64::Engine;
 use serde_json::json;
 
 use super::BuildContext;
-use crate::archive::{build_archive, collect_tree};
+use crate::archive::{build_archive_with_temp_directory, collect_tree_with_temp_directory};
 use crate::dmverity::{VerityFormatResult, verity_format_to};
 use crate::erofs::{erofs_set_uuid_at, lz4_options, stream_erofs_image};
 use crate::error::{Error, Result};
@@ -91,7 +91,7 @@ fn build_erofs_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
         "  EROFS \"{name}\": collecting {} input(s) ...",
         cfg.input.len()
     );
-    let root = collect_tree(&resolved)?;
+    let root = collect_tree_with_temp_directory(&resolved, Some(&ctx.build_temp_directory))?;
     drop(resolved);
     eprintln!("  EROFS \"{name}\": building image ...");
 
@@ -202,7 +202,7 @@ fn merge_dm_verity(
 /// substitution, `build:` dispatch, and `in:` descent), and
 /// `${CONTENTHASH}` / `${VAR}` in the destination names are substituted. The
 /// returned set carries resolved sources (local paths, virtual files, or
-/// virtual trees) and can be passed directly to [`build_archive`] or
+/// virtual trees) and can be passed directly to [`crate::archive::build_archive`] or
 /// [`compute_content_sizes`](crate::archive::compute_content_sizes).
 pub fn resolve_files_set(ctx: &BuildContext, input: &ConfigFilesSet) -> Result<ResolvedFilesSet> {
     let mut resolved: ResolvedFilesSet = Vec::with_capacity(input.len());
@@ -258,7 +258,13 @@ pub fn build_cpio_artifact(
     let resolved = resolve_files_set(ctx, &input)?;
 
     let output_file = ctx.create_temp_file();
-    build_archive(&resolved, fmt, &output_file, level)?;
+    build_archive_with_temp_directory(
+        &resolved,
+        fmt,
+        &output_file,
+        level,
+        Some(&ctx.build_temp_directory),
+    )?;
     Ok(output_file)
 }
 
@@ -314,11 +320,12 @@ pub(crate) fn file_or_cpio_directory(ctx: &BuildContext, input: &str) -> Result<
                 exclude_patterns: None,
             }];
             let output_file = ctx.create_temp_file();
-            build_archive(
+            build_archive_with_temp_directory(
                 &resolved,
                 ctx.config.cpio.format.unwrap_or(ArchiveFormat::Cpio),
                 &output_file,
                 ctx.config.cpio.compression_level,
+                Some(&ctx.build_temp_directory),
             )?;
             Ok(output_file)
         }
@@ -820,7 +827,7 @@ mod tests {
     use fs_erofs::mkfs::{BuildOptions, Node, NodeMeta, build_image, build_image_with};
 
     use super::*;
-    use crate::archive::FileSource;
+    use crate::archive::{FileSource, collect_tree};
     use crate::dmverity::verity_format;
     use crate::erofs::erofs_set_uuid;
     use crate::input::VirtualFile;
