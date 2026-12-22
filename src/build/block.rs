@@ -267,15 +267,8 @@ fn ext4_lost_found_blocks(block_size: u64) -> u64 {
     (16 * 1024 / block_size).clamp(2, 12)
 }
 
-/// Minimum size (in bytes) of an ext4 filesystem able to hold `data_size`
-/// bytes of file content, including the filesystem's own metadata overhead.
-///
-/// This mirrors rust-fs-ext4 0.9's `format_block_groups` with an explicit inode
-/// count of 8192 per kept group. It includes the capped group size, rounded
-/// inode tables, sparse superblock backups, group 0's root and lost+found
-/// blocks, and the formatter's short-last-group drop rule. It returns the
-/// smallest size whose capacity, and every larger size's capacity, hold the
-/// requested data despite inode-count jumps.
+/// Free data blocks rust-fs-ext4 0.9 leaves on a `size_blocks` volume
+/// formatted with [`ext4_inodes_count`].
 fn ext4_capacity_blocks(size_blocks: u64, block_size: u64) -> u64 {
     if size_blocks == 0 {
         return 0;
@@ -360,6 +353,15 @@ fn ext4_first_fitting_block(mut low: u64, mut high: u64, need: u64, block_size: 
     low
 }
 
+/// Minimum size (in bytes) of an ext4 filesystem able to hold `data_size`
+/// bytes of file content, including the filesystem's own metadata overhead.
+///
+/// This mirrors rust-fs-ext4 0.9's `format_block_groups` with an explicit inode
+/// count of 8192 per kept group. It includes the capped group size, rounded
+/// inode tables, sparse superblock backups, group 0's root and lost+found
+/// blocks, and the formatter's short-last-group drop rule. It returns the
+/// smallest size whose capacity, and every larger size's capacity, hold the
+/// requested data despite inode-count jumps.
 pub(crate) fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
     const MIN_BLOCKS: u64 = 64; // formatter hard minimum (size_bytes / block_size)
     let need = data_size.div_ceil(block_size);
