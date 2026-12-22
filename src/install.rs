@@ -3032,7 +3032,7 @@ fn map_cpio_err(e: hadris_cpio::Error) -> Error {
 #[cfg(test)]
 mod ext4_many_empty_files_tests {
     use super::format_ext4;
-    use crate::archive::{Meta, TreeNode};
+    use crate::archive::{FileSource, Meta, TreeNode};
     use crate::blockfile::BlockFile;
     use std::fs::OpenOptions;
     use std::path::PathBuf;
@@ -3090,7 +3090,7 @@ mod ext4_many_empty_files_tests {
                     format!("empty-{i:04}"),
                     TreeNode::File {
                         meta: meta.clone(),
-                        content: Vec::new(),
+                        content: FileSource::Bytes(Vec::new()),
                     },
                 )
             })
