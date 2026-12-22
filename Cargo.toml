@@ -60,6 +60,7 @@ hadris-part = { version = "2.5.0", features = ["std", "write", "rand", "crc"] }
 rust-fs-erofs = "0.7"
 rust-fs-ext4 = "0.9"
 rust-fs-core = "0.5"
+tempfile = "3"
 # LUKS2 (pure-Rust writer + reader; luks-core is used for read/decrypt interop)
 luks_core = { version = "0.2", package = "luks-core" }
 # Crypto primitives for the LUKS2 writer. luks-core (reader) still pins older
@@ -93,6 +94,9 @@ if-addrs = "0.16"
 # `tar` uses transitively. Target-gated because the crate is Unix-only.
 [target.'cfg(unix)'.dependencies]
 xattr = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 # Already regular dependencies; re-declared here so integration tests can build
