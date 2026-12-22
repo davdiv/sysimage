@@ -496,20 +496,17 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
 fn local_file_source(path: &Path, size: u64) -> Result<FileSource> {
     #[cfg(target_os = "linux")]
     {
-        use std::io::{self, Seek};
+        use std::io;
 
         const SYSFS_MAGIC: rustix::fs::FsWord = 0x6265_6572;
         let fs_type = rustix::fs::statfs(path).map_err(io::Error::from)?.f_type;
         if matches!(fs_type, rustix::fs::PROC_SUPER_MAGIC | SYSFS_MAGIC) {
             let mut spool = tempfile::NamedTempFile::new()?;
             let size = io::copy(&mut fs::File::open(path)?, &mut spool)?;
+            let spool = spool.into_temp_path();
             return Ok(FileSource::Reader {
                 size,
-                open: Arc::new(move || {
-                    let mut file = spool.reopen()?;
-                    file.rewind()?;
-                    Ok(Box::new(file))
-                }),
+                open: Arc::new(move || Ok(Box::new(fs::File::open(&spool)?))),
             });
         }
     }
