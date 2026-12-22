@@ -88,10 +88,7 @@ fn process_fs(ctx: &BuildContext, block: &ConfigBlockFs, is_fat: bool) -> Result
         // Resolve inputs (build: dispatch, ${VAR} substitution) and collect the
         // file tree once — used both for size measurement and archive/tree output.
         let resolved = super::artifacts::resolve_files_set(ctx, files)?;
-        let root = crate::archive::collect_tree_with_temp_directory(
-            &resolved,
-            Some(&ctx.build_temp_directory),
-        )?;
+        let root = crate::archive::collect_tree(&resolved)?;
 
         // CPIO's newc format cannot carry extended attributes. When the tree
         // has any and the format was only defaulted, use tar (whose PAX records
