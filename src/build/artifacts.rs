@@ -2,6 +2,8 @@
 
 use std::fs::File;
 use std::io::Seek;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use base64::Engine;
@@ -95,6 +97,11 @@ fn build_erofs_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
 
     let salt_bytes = hex::decode(&dm_verity.salt)
         .map_err(|e| Error::msg(format!("invalid dm-verity salt: {e}")))?;
+    #[cfg(unix)]
+    let mut image = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(&ctx.build_temp_directory)?;
+    #[cfg(not(unix))]
     let mut image = tempfile::NamedTempFile::new_in(&ctx.build_temp_directory)?;
     let size = stream_erofs_image(
         root,

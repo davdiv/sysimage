@@ -177,6 +177,25 @@ dmVerity:
         "names: {names:?}"
     );
     assert!(names.contains(&"var".to_string()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rootfs = lvm
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str().unwrap().starts_with("rootfs-"))
+            .unwrap();
+        let image = output.join(rootfs["content"]["file"].as_str().unwrap());
+        let reference = workdir.path().join("default-mode");
+        fs::write(&reference, []).unwrap();
+        assert_eq!(
+            fs::metadata(image).unwrap().permissions().mode(),
+            fs::metadata(reference).unwrap().permissions().mode()
+        );
+    }
 }
 
 #[test]
