@@ -238,15 +238,6 @@ pub(crate) fn fat_min_size(
     volume
 }
 
-/// Minimum size (in bytes) of an ext4 filesystem able to hold `data_size`
-/// bytes of file content, including the filesystem's own metadata overhead.
-///
-/// This mirrors rust-fs-ext4 0.9's `format_block_groups` with an explicit inode
-/// count of 8192 per undropped group. It includes the capped group size, rounded
-/// inode tables, sparse superblock backups, group 0's root and lost+found
-/// blocks, and the formatter's short-last-group drop rule. The result is found
-/// by growing or shrinking the candidate until the formatted groups hold the
-/// requested data.
 const EXT4_INODE_SIZE: u64 = 256;
 const EXT4_DESC_SIZE: u64 = 64;
 const EXT4_MAX_BLOCKS_PER_GROUP: u64 = (1 << 16) - 8;
@@ -276,6 +267,15 @@ fn ext4_lost_found_blocks(block_size: u64) -> u64 {
     (16 * 1024 / block_size).clamp(2, 12)
 }
 
+/// Minimum size (in bytes) of an ext4 filesystem able to hold `data_size`
+/// bytes of file content, including the filesystem's own metadata overhead.
+///
+/// This mirrors rust-fs-ext4 0.9's `format_block_groups` with an explicit inode
+/// count of 8192 per kept group. It includes the capped group size, rounded
+/// inode tables, sparse superblock backups, group 0's root and lost+found
+/// blocks, and the formatter's short-last-group drop rule. The result is found
+/// by growing or shrinking the candidate until the formatted groups hold the
+/// requested data.
 pub(crate) fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
     const MIN_BLOCKS: u64 = 64; // formatter hard minimum (size_bytes / block_size)
 
