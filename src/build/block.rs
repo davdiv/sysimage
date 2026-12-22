@@ -65,6 +65,11 @@ fn process_fs(ctx: &BuildContext, block: &ConfigBlockFs, is_fat: bool) -> Result
     // cluster size is auto-selected by the formatter when `block_size` is
     // `None`; 512 is used only for the on-disk size approximation.
     let block_size = block.block_size.unwrap_or(if is_fat { 512 } else { 4096 }) as u64;
+    if !is_fat && block_size < 1024 {
+        return Err(Error::msg(format!(
+            "ext4 blockSize must be at least 1024 (got {block_size})"
+        )));
+    }
 
     let mut archive_file = None;
     let mut tree_key = None;
@@ -364,6 +369,7 @@ fn ext4_first_fitting_block(mut low: u64, mut high: u64, need: u64, block_size: 
 /// requested data despite inode-count jumps.
 pub(crate) fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
     const MIN_BLOCKS: u64 = 64; // formatter hard minimum (size_bytes / block_size)
+    debug_assert!(block_size >= 1024);
     let need = data_size.div_ceil(block_size);
     let bpg = ext4_blocks_per_group(block_size);
     let group0_overhead = ext4_group_meta_blocks(0, ext4_gdt_blocks(1, block_size))
