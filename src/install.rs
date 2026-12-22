@@ -2257,11 +2257,20 @@ fn format_ext4<R: BlockRegion>(
     tree: Option<&crate::archive::TreeNode>,
     block_size: u32,
 ) -> Result<()> {
+    use fs_ext4::features::FsFlavor;
     use fs_ext4::fs::Filesystem;
-    use fs_ext4::mkfs::format_filesystem;
+    use fs_ext4::mkfs::{FormatOptions, format_filesystem_with_options};
 
     let dev: Arc<R> = Arc::new(region.clone());
-    format_filesystem(&*dev, None, None, size, block_size).map_err(map_ext4_err)?;
+    let options = FormatOptions {
+        inodes_count: Some(crate::build::block::ext4_inodes_count(
+            size,
+            u64::from(block_size),
+        )),
+        ..FormatOptions::new(FsFlavor::Ext4)
+    };
+    format_filesystem_with_options(&*dev, None, None, size, block_size, &options)
+        .map_err(map_ext4_err)?;
     if let Some((archive_path, format, total_bytes)) = archive {
         let fs = Filesystem::mount(dev).map_err(map_ext4_err)?;
         let mut sink = Ext4ContentSink { fs: &fs };
@@ -3018,4 +3027,77 @@ fn map_fat_err(e: hadris_fat::error::Error) -> Error {
 }
 fn map_cpio_err(e: hadris_cpio::Error) -> Error {
     Error::msg(format!("cpio: {e}"))
+}
+
+#[cfg(test)]
+mod ext4_many_empty_files_tests {
+    use super::format_ext4;
+    use crate::archive::{Meta, TreeNode};
+    use crate::blockfile::BlockFile;
+    use std::fs::OpenOptions;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempImage {
+        path: PathBuf,
+        region: BlockFile,
+    }
+
+    impl TempImage {
+        fn new(size: u64) -> Self {
+            let id = NEXT_IMAGE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sysimage-ext4-many-empty-{}-{id}.img",
+                std::process::id()
+            ));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(size).unwrap();
+            Self {
+                path,
+                region: BlockFile::from_file(file, 0, size),
+            }
+        }
+    }
+
+    impl Drop for TempImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn ext4_minimum_image_holds_many_empty_files() {
+        let block_size = 4096u32;
+        let directory_entry_bytes = 3000 * 32;
+        let size = crate::build::block::ext4_min_size(directory_entry_bytes, u64::from(block_size));
+        let meta = Meta {
+            perms: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            xattrs: Vec::new(),
+        };
+        let children = (0..3000)
+            .map(|i| {
+                (
+                    format!("empty-{i:04}"),
+                    TreeNode::File {
+                        meta: meta.clone(),
+                        content: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let root = TreeNode::Dir { meta, children };
+        let image = TempImage::new(size);
+        format_ext4(&image.region, size, None, Some(&root), block_size)
+            .expect("writing 3000 empty files to a minimum-sized ext4 image should succeed");
+    }
 }

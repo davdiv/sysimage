@@ -209,12 +209,16 @@ fn xattr_specs(meta: &Meta) -> Result<Vec<XattrSpec>> {
 /// The tree is consumed: each file's `Vec<u8>` is moved into the resulting
 /// node rather than cloned. This keeps peak memory close to one copy of the
 /// rootfs instead of two.
-fn tree_to_erofs(node: TreeNode, timestamp_ms: u64, compression: ErofsCompression) -> Result<Node> {
+fn tree_to_erofs(
+    node: TreeNode,
+    timestamp_ms: u64,
+    compression: ErofsCompression,
+) -> Result<Node<'static>> {
     match node {
         TreeNode::Dir { meta, children } => {
             let nm = node_meta(&meta, timestamp_ms);
             let xattrs = xattr_specs(&meta)?;
-            let mut entries: BTreeMap<String, Node> = BTreeMap::new();
+            let mut entries: BTreeMap<String, Node<'static>> = BTreeMap::new();
             for (name, child) in children {
                 entries.insert(name, tree_to_erofs(child, timestamp_ms, compression)?);
             }
@@ -285,7 +289,7 @@ fn make_file_node(
     meta: NodeMeta,
     xattrs: Vec<XattrSpec>,
     compression: ErofsCompression,
-) -> Node {
+) -> Node<'static> {
     match compression.to_algo() {
         None => Node::File {
             mode,

@@ -65,6 +65,11 @@ fn process_fs(ctx: &BuildContext, block: &ConfigBlockFs, is_fat: bool) -> Result
     // cluster size is auto-selected by the formatter when `block_size` is
     // `None`; 512 is used only for the on-disk size approximation.
     let block_size = block.block_size.unwrap_or(if is_fat { 512 } else { 4096 }) as u64;
+    if !is_fat && block_size < 1024 {
+        return Err(Error::msg(format!(
+            "ext4 blockSize must be at least 1024 (got {block_size})"
+        )));
+    }
 
     let mut archive_file = None;
     let mut tree_key = None;
@@ -238,53 +243,222 @@ pub(crate) fn fat_min_size(
     volume
 }
 
+const EXT4_INODE_SIZE: u64 = 256;
+const EXT4_DESC_SIZE: u64 = 64;
+const EXT4_MAX_BLOCKS_PER_GROUP: u64 = (1 << 16) - 8;
+const EXT4_MIN_LAST_GROUP_DATA_BLOCKS: u64 = 50;
+
+fn ext4_blocks_per_group(block_size: u64) -> u64 {
+    (8 * block_size).min(EXT4_MAX_BLOCKS_PER_GROUP)
+}
+
+fn ext4_gdt_blocks(group_count: u64, block_size: u64) -> u64 {
+    (group_count * EXT4_DESC_SIZE).div_ceil(block_size)
+}
+
+fn ext4_group_meta_blocks(group: u64, gdt_blocks: u64) -> u64 {
+    if group_has_super(group) {
+        1 + gdt_blocks
+    } else {
+        0
+    }
+}
+
+fn ext4_superblock_group_count(group_count: u64) -> u64 {
+    let mut count = group_count.min(2);
+    for base in [3, 5, 7] {
+        let mut group = base;
+        while group < group_count {
+            count += 1;
+            let Some(next) = group.checked_mul(base) else {
+                break;
+            };
+            group = next;
+        }
+    }
+    count
+}
+
+fn ext4_inode_table_blocks(inodes_per_group: u64, block_size: u64) -> u64 {
+    (inodes_per_group * EXT4_INODE_SIZE).div_ceil(block_size)
+}
+
+fn ext4_lost_found_blocks(block_size: u64) -> u64 {
+    (16 * 1024 / block_size).clamp(2, 12)
+}
+
+/// Free data blocks rust-fs-ext4 0.9 leaves on a `size_blocks` volume
+/// formatted with [`ext4_inodes_count`].
+fn ext4_capacity_blocks(size_blocks: u64, block_size: u64) -> u64 {
+    if size_blocks == 0 {
+        return 0;
+    }
+    let bpg = ext4_blocks_per_group(block_size);
+    let inodes_count = u64::from(ext4_inodes_count(
+        size_blocks.saturating_mul(block_size),
+        block_size,
+    ));
+    let mut formatted_blocks = size_blocks;
+    let (group_count, gdt_blocks, inode_table_blocks) = loop {
+        let group_count = formatted_blocks.div_ceil(bpg);
+        let gdt_blocks = ext4_gdt_blocks(group_count, block_size);
+        let per_block = block_size / EXT4_INODE_SIZE;
+        let inodes_per_group = inodes_count.div_ceil(group_count).div_ceil(per_block) * per_block;
+        let inodes_per_group = (inodes_per_group / 8 * 8).min(65_536 - per_block);
+        let inode_table_blocks = ext4_inode_table_blocks(inodes_per_group, block_size);
+        let last = group_count - 1;
+        let last_len = formatted_blocks - last * bpg;
+        let last_needs = ext4_group_meta_blocks(last, gdt_blocks)
+            + 2
+            + inode_table_blocks
+            + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+        if last > 0 && last_len < last_needs {
+            formatted_blocks = last * bpg;
+            continue;
+        }
+        break (group_count, gdt_blocks, inode_table_blocks);
+    };
+    let overhead = group_count * (2 + inode_table_blocks)
+        + ext4_superblock_group_count(group_count) * (1 + gdt_blocks)
+        + 1
+        + ext4_lost_found_blocks(block_size);
+    formatted_blocks.saturating_sub(overhead)
+}
+
+fn ext4_next_inode_count_crossing(size_blocks: u64, block_size: u64) -> u64 {
+    let bpg = ext4_blocks_per_group(block_size);
+    let full_groups = size_blocks / bpg;
+    let partial_len = size_blocks % bpg;
+    let next_group = if full_groups == 0 {
+        1
+    } else if partial_len > 0 {
+        let gdt_blocks = ext4_gdt_blocks(full_groups + 1, block_size);
+        let threshold = ext4_group_meta_blocks(full_groups, gdt_blocks)
+            + 2
+            + ext4_inode_table_blocks(8192, block_size)
+            + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+        if partial_len < threshold {
+            full_groups
+        } else {
+            full_groups + 1
+        }
+    } else {
+        full_groups
+    };
+    let gdt_blocks = ext4_gdt_blocks(next_group + 1, block_size);
+    let threshold = ext4_group_meta_blocks(next_group, gdt_blocks)
+        + 2
+        + ext4_inode_table_blocks(8192, block_size)
+        + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+    next_group.saturating_mul(bpg).saturating_add(threshold)
+}
+
+fn ext4_first_fitting_block(mut low: u64, mut high: u64, need: u64, block_size: u64) -> u64 {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if ext4_capacity_blocks(mid, block_size) >= need {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
 /// Minimum size (in bytes) of an ext4 filesystem able to hold `data_size`
 /// bytes of file content, including the filesystem's own metadata overhead.
 ///
-/// This mirrors the geometry used at install time by
-/// `rust-fs-ext4::mkfs::format_block_groups` (the ext4 path, `block_size >=
-/// 2048`): 8192 inodes per group, 256-byte inodes, 64-byte group descriptors,
-/// `blocks_per_group = 8 * block_size`, and sparse superblock backups (groups
-/// 0, 1, and powers of 3/5/7). Each group contributes a superblock backup +
-/// GDT copy (when it hosts a backup), a block bitmap, an inode bitmap, an
-/// inode table, and group 0 additionally contributes the root directory.
-///
-/// Because the number of block groups — and thus the GDT size and the count of
-/// superblock backups — depends on the total size, the result is found by
-/// iterating to a fixed point: grow the device by the metadata overhead, which
-/// may push it into another group, until the block count stabilises.
-fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
-    const INODES_PER_GROUP: u64 = 8192;
-    const INODE_SIZE: u64 = 256; // ext4
-    const DESC_SIZE: u64 = 64; // ext4 64-bit block group descriptors
+/// This mirrors rust-fs-ext4 0.9's `format_block_groups` with an explicit inode
+/// count of 8192 per kept group. It includes the capped group size, rounded
+/// inode tables, sparse superblock backups, group 0's root and lost+found
+/// blocks, and the formatter's short-last-group drop rule. It returns the
+/// smallest size whose capacity, and every larger size's capacity, hold the
+/// requested data despite inode-count jumps.
+pub(crate) fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
     const MIN_BLOCKS: u64 = 64; // formatter hard minimum (size_bytes / block_size)
-
-    let bpg = 8 * block_size; // blocks per group
-    let inode_table_blocks = (INODES_PER_GROUP * INODE_SIZE).div_ceil(block_size);
-    let data_blocks = data_size.div_ceil(block_size);
-
-    let mut blocks = std::cmp::max(data_blocks, MIN_BLOCKS);
-    for _ in 0..64 {
-        let group_count = blocks.div_ceil(bpg).max(1);
-        let gdt_blocks = (group_count * DESC_SIZE).div_ceil(block_size);
-        let mut overhead: u64 = 0;
-        for g in 0..group_count {
-            let group_meta = if group_has_super(g) {
-                1 + gdt_blocks
+    debug_assert!(block_size >= 1024);
+    let need = data_size.div_ceil(block_size);
+    let bpg = ext4_blocks_per_group(block_size);
+    let group0_overhead = ext4_group_meta_blocks(0, ext4_gdt_blocks(1, block_size))
+        + 2
+        + ext4_inode_table_blocks(8192, block_size)
+        + 1
+        + ext4_lost_found_blocks(block_size);
+    let mut size_blocks = need.max(MIN_BLOCKS).max(group0_overhead);
+    if need > 0 {
+        let mut upper_groups = need.div_ceil(bpg / 2).saturating_add(2);
+        assert!(
+            ext4_capacity_blocks(upper_groups * bpg, block_size) >= need,
+            "ext4 capacity upper bound does not fit requested data"
+        );
+        let mut failing_groups = 0;
+        while failing_groups + 1 < upper_groups {
+            let mid_groups = failing_groups + (upper_groups - failing_groups) / 2;
+            if ext4_capacity_blocks(mid_groups * bpg, block_size) < need {
+                failing_groups = mid_groups;
             } else {
-                0
-            };
-            // super/backup + GDT + block bitmap + inode bitmap + inode table;
-            // group 0 also reserves the root-directory block.
-            overhead += group_meta + 2 + inode_table_blocks + u64::from(g == 0);
+                upper_groups = mid_groups;
+            }
         }
-        let need = std::cmp::max(data_blocks + overhead, MIN_BLOCKS);
-        if need == blocks {
-            return need * block_size;
-        }
-        blocks = need;
+        size_blocks = size_blocks.max(failing_groups * bpg + 1);
     }
-    blocks * block_size
+    loop {
+        let capacity = ext4_capacity_blocks(size_blocks, block_size);
+        if capacity >= need {
+            let group_count = size_blocks.div_ceil(bpg);
+            let last_group = group_count - 1;
+            let last_len = size_blocks - last_group * bpg;
+            let gdt_blocks = ext4_gdt_blocks(group_count, block_size);
+            let threshold = ext4_group_meta_blocks(last_group, gdt_blocks)
+                + 2
+                + ext4_inode_table_blocks(8192, block_size)
+                + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+            if last_group > 0 && !size_blocks.is_multiple_of(bpg) && last_len < threshold {
+                let crossing = last_group.saturating_mul(bpg).saturating_add(threshold);
+                let crossing_capacity = ext4_capacity_blocks(crossing, block_size);
+                if crossing_capacity < need {
+                    size_blocks = crossing.saturating_add(need - crossing_capacity);
+                    continue;
+                }
+            }
+            return size_blocks.saturating_mul(block_size);
+        }
+
+        let crossing = ext4_next_inode_count_crossing(size_blocks, block_size);
+        let guess = size_blocks.saturating_add(need - capacity);
+        let upper = guess.min(crossing.saturating_sub(1));
+        if upper > size_blocks && ext4_capacity_blocks(upper, block_size) >= need {
+            size_blocks =
+                ext4_first_fitting_block(size_blocks.saturating_add(1), upper, need, block_size);
+        } else if guess < crossing {
+            size_blocks = guess;
+        } else {
+            size_blocks = crossing;
+        }
+    }
+}
+
+/// Choose 8192 inodes per ext4 block group that rust-fs-ext4 0.9 keeps,
+/// capped to the on-disk superblock field width.
+pub(crate) fn ext4_inodes_count(size_bytes: u64, block_size: u64) -> u32 {
+    let blocks_per_group = ext4_blocks_per_group(block_size);
+    let group_count = (size_bytes / block_size).div_ceil(blocks_per_group);
+    if group_count == 0 {
+        return 0;
+    }
+    let gdt_blocks = ext4_gdt_blocks(group_count, block_size);
+    let last_group = group_count - 1;
+    let last_len = size_bytes / block_size - last_group * blocks_per_group;
+    let last_group_needs = ext4_group_meta_blocks(last_group, gdt_blocks)
+        + 2
+        + ext4_inode_table_blocks(8192, block_size)
+        + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+    let kept_groups = if last_group == 0 || last_len >= last_group_needs {
+        group_count
+    } else {
+        group_count - 1
+    };
+    8192u64.saturating_mul(kept_groups).min(u64::from(u32::MAX)) as u32
 }
 
 /// Mirror of `rust-fs-ext4::mkfs::group_has_super`: a group hosts a superblock
@@ -761,5 +935,332 @@ mod fat_min_tests {
         // produces a 32 MiB minimum (the formatter rejects smaller volumes).
         let m = fat_min_size(0, 0, 0, None, FatVersion::Fat32);
         assert!(m >= 32 * 1024 * 1024, "{m} should be >= 32 MiB for FAT32");
+    }
+}
+
+#[cfg(test)]
+mod ext4_min_tests {
+    use super::{
+        EXT4_MIN_LAST_GROUP_DATA_BLOCKS, ext4_blocks_per_group, ext4_capacity_blocks,
+        ext4_gdt_blocks, ext4_group_meta_blocks, ext4_inode_table_blocks, ext4_inodes_count,
+        ext4_lost_found_blocks, ext4_min_size, ext4_next_inode_count_crossing,
+        ext4_superblock_group_count,
+    };
+    use fs_ext4::block_io::BlockDevice;
+    use fs_ext4::features::FsFlavor;
+    use fs_ext4::mkfs::{FormatOptions, format_filesystem_with_options};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const PAGE_SIZE: usize = 4096;
+
+    struct SparseDevice {
+        size: u64,
+        pages: Mutex<BTreeMap<u64, Vec<u8>>>,
+    }
+
+    impl SparseDevice {
+        fn new(size: u64) -> Self {
+            Self {
+                size,
+                pages: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn check_bounds(&self, offset: u64, len: usize) -> fs_ext4::error::Result<()> {
+            if offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.size)
+            {
+                return Err(fs_ext4::error::Error::OutOfBounds);
+            }
+            Ok(())
+        }
+    }
+
+    impl BlockDevice for SparseDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_ext4::error::Result<()> {
+            self.check_bounds(offset, buf.len())?;
+            buf.fill(0);
+            let pages = self.pages.lock().unwrap();
+            let mut position = offset;
+            let mut remaining = buf;
+            while !remaining.is_empty() {
+                let page_no = position / PAGE_SIZE as u64;
+                let page_offset = (position % PAGE_SIZE as u64) as usize;
+                let len = remaining.len().min(PAGE_SIZE - page_offset);
+                if let Some(page) = pages.get(&page_no) {
+                    remaining[..len].copy_from_slice(&page[page_offset..page_offset + len]);
+                }
+                position += len as u64;
+                remaining = &mut remaining[len..];
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> fs_ext4::error::Result<()> {
+            self.check_bounds(offset, buf.len())?;
+            let mut pages = self.pages.lock().unwrap();
+            let mut position = offset;
+            let mut remaining = buf;
+            while !remaining.is_empty() {
+                let page_no = position / PAGE_SIZE as u64;
+                let page_offset = (position % PAGE_SIZE as u64) as usize;
+                let len = remaining.len().min(PAGE_SIZE - page_offset);
+                let page = pages.entry(page_no).or_insert_with(|| vec![0; PAGE_SIZE]);
+                page[page_offset..page_offset + len].copy_from_slice(&remaining[..len]);
+                position += len as u64;
+                remaining = &remaining[len..];
+            }
+            Ok(())
+        }
+
+        fn size_bytes(&self) -> u64 {
+            self.size
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn ext4_min_size_fits_explicit_inode_count_and_data() {
+        for block_size in [2048u64, 4096] {
+            let group_bytes = 8 * block_size * block_size;
+            let data_sizes = [
+                0,
+                3 * block_size,
+                group_bytes - 1,
+                group_bytes + 1,
+                2 * group_bytes + 5 * block_size,
+            ];
+            for data_size in data_sizes {
+                let size = ext4_min_size(data_size, block_size);
+                let dev = Arc::new(SparseDevice::new(size));
+                let options = FormatOptions {
+                    inodes_count: Some(ext4_inodes_count(size, block_size)),
+                    ..FormatOptions::new(FsFlavor::Ext4)
+                };
+                format_filesystem_with_options(
+                    &*dev,
+                    None,
+                    None,
+                    size,
+                    block_size as u32,
+                    &options,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("format failed for {block_size}-byte blocks and {data_size} data bytes: {e:?}")
+                });
+
+                let fs = fs_ext4::fs::Filesystem::mount(dev).unwrap();
+                assert!(
+                    fs.sb.free_blocks_count >= data_size.div_ceil(block_size),
+                    "{block_size}-byte blocks, {data_size} data bytes: only {} free blocks",
+                    fs.sb.free_blocks_count
+                );
+                assert!(
+                    fs.sb.free_inodes_count >= 8192u32.saturating_sub(fs.sb.first_inode),
+                    "{block_size}-byte blocks, {data_size} data bytes: only {} free inodes",
+                    fs.sb.free_inodes_count
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ext4_capacity_sweep_stays_above_the_minimum() {
+        for block_size in [2048u64, 4096] {
+            let bpg = ext4_blocks_per_group(block_size);
+            let t = ext4_group_meta_blocks(1, ext4_gdt_blocks(2, block_size))
+                + 2
+                + ext4_inode_table_blocks(8192, block_size)
+                + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+            let in_zone_end = bpg + t - 1;
+            let cases = [
+                (
+                    "inode-count discontinuity",
+                    ext4_capacity_blocks(in_zone_end, block_size),
+                    Some(in_zone_end),
+                ),
+                (
+                    "before a group boundary",
+                    ext4_capacity_blocks(bpg - 1, block_size),
+                    None,
+                ),
+                ("small", 16, None),
+                ("multiple groups", 2 * bpg + 5, None),
+                ("several groups", 5 * bpg + 123, None),
+                ("many groups", 12 * bpg + 2200, None),
+            ];
+
+            for (name, need, zone) in cases {
+                let s0 = ext4_min_size(need * block_size, block_size) / block_size;
+                assert!(
+                    ext4_capacity_blocks(s0, block_size) >= need,
+                    "{block_size}-byte blocks, {name}: s0={s0} does not fit {need} blocks"
+                );
+                if let Some(end) = zone {
+                    assert!(
+                        s0 > end,
+                        "{block_size}-byte blocks, {name}: expected minimum above crossing at {end}, got {s0}"
+                    );
+                }
+                let previous = s0 - 1;
+                assert!(
+                    ext4_capacity_blocks(previous, block_size) < need
+                        || ext4_capacity_blocks(
+                            ext4_next_inode_count_crossing(previous, block_size),
+                            block_size
+                        ) < need,
+                    "{block_size}-byte blocks, {name}: {previous} blocks is already valid for all larger sizes"
+                );
+                let sweep_end = s0 + bpg + t + 200;
+                for size_blocks in s0..=sweep_end {
+                    assert!(
+                        ext4_capacity_blocks(size_blocks, block_size) >= need,
+                        "{block_size}-byte blocks, {name}: size {size_blocks} holds {} of {need} needed blocks",
+                        ext4_capacity_blocks(size_blocks, block_size)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ext4_superblock_group_count_matches_group_predicate() {
+        for group_count in 0..1024 {
+            assert_eq!(
+                ext4_superblock_group_count(group_count),
+                (0..group_count)
+                    .filter(|&group| super::group_has_super(group))
+                    .count() as u64,
+                "{group_count} groups"
+            );
+        }
+    }
+
+    #[test]
+    fn ext4_min_size_handles_four_tib_volumes() {
+        let data_size = 4 * 1024 * 1024 * 1024 * 1024u64;
+        for block_size in [2048u64, 4096] {
+            let need = data_size.div_ceil(block_size);
+            let size_blocks = ext4_min_size(data_size, block_size) / block_size;
+            assert!(
+                ext4_capacity_blocks(size_blocks, block_size) >= need,
+                "{block_size}-byte blocks: {size_blocks} blocks do not fit {need} data blocks"
+            );
+            let crossing = ext4_next_inode_count_crossing(size_blocks, block_size);
+            assert!(
+                ext4_capacity_blocks(crossing, block_size) >= need,
+                "{block_size}-byte blocks: next crossing at {crossing} holds only {} of {need} data blocks",
+                ext4_capacity_blocks(crossing, block_size)
+            );
+        }
+    }
+
+    #[test]
+    fn ext4_capacity_matches_formatter_free_blocks() {
+        for block_size in [2048u64, 4096] {
+            let bpg = ext4_blocks_per_group(block_size);
+            let keep_threshold = ext4_group_meta_blocks(1, ext4_gdt_blocks(2, block_size))
+                + 2
+                + ext4_inode_table_blocks(4096, block_size)
+                + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+            let drop_threshold = ext4_group_meta_blocks(1, ext4_gdt_blocks(2, block_size))
+                + 2
+                + ext4_inode_table_blocks(8192, block_size)
+                + EXT4_MIN_LAST_GROUP_DATA_BLOCKS;
+            let sizes = [
+                ext4_min_size(0, block_size) / block_size,
+                bpg - 1,
+                bpg,
+                bpg + 1,
+                bpg + keep_threshold,
+                bpg + drop_threshold - 1,
+                bpg + drop_threshold,
+                bpg + drop_threshold + 1,
+                2 * bpg + 1,
+            ];
+            for size_blocks in sizes {
+                let size = size_blocks * block_size;
+                let dev = Arc::new(SparseDevice::new(size));
+                let options = FormatOptions {
+                    inodes_count: Some(ext4_inodes_count(size, block_size)),
+                    ..FormatOptions::new(FsFlavor::Ext4)
+                };
+                format_filesystem_with_options(
+                    &*dev,
+                    None,
+                    None,
+                    size,
+                    block_size as u32,
+                    &options,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "format failed for {block_size}-byte blocks and {size_blocks} blocks: {e:?}"
+                    )
+                });
+                let fs = fs_ext4::fs::Filesystem::mount(dev).unwrap();
+                assert_eq!(
+                    fs.sb.free_blocks_count,
+                    ext4_capacity_blocks(size_blocks, block_size),
+                    "{block_size}-byte blocks, {size_blocks} blocks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ext4_partition_slack_keeps_data_with_a_short_extra_group() {
+        for block_size in [2048u64, 4096] {
+            let bpg = ext4_blocks_per_group(block_size);
+            let gdt_blocks = ext4_gdt_blocks(1, block_size);
+            let one_group_overhead = ext4_group_meta_blocks(0, gdt_blocks)
+                + 2
+                + ext4_inode_table_blocks(8192, block_size)
+                + 1
+                + ext4_lost_found_blocks(block_size);
+            let data_blocks = bpg - 10 - one_group_overhead;
+            let data_size = data_blocks * block_size;
+            let min_size = ext4_min_size(data_size, block_size);
+            assert_eq!(min_size / block_size, bpg - 10);
+
+            for added_blocks in [0, 1, 10, 11, 20, 30, 70, 110, 410] {
+                let size = min_size + added_blocks * block_size;
+                let dev = Arc::new(SparseDevice::new(size));
+                let options = FormatOptions {
+                    inodes_count: Some(ext4_inodes_count(size, block_size)),
+                    ..FormatOptions::new(FsFlavor::Ext4)
+                };
+                format_filesystem_with_options(
+                    &*dev,
+                    None,
+                    None,
+                    size,
+                    block_size as u32,
+                    &options,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "format failed for {block_size}-byte blocks with {added_blocks} added blocks: {e:?}"
+                    )
+                });
+
+                let fs = fs_ext4::fs::Filesystem::mount(dev).unwrap();
+                assert!(
+                    fs.sb.free_blocks_count >= data_blocks,
+                    "{block_size}-byte blocks, {added_blocks} added blocks: only {} free blocks for {data_blocks} data blocks",
+                    fs.sb.free_blocks_count
+                );
+                assert!(
+                    fs.sb.free_inodes_count >= 8192u32.saturating_sub(fs.sb.first_inode),
+                    "{block_size}-byte blocks, {added_blocks} added blocks: only {} free inodes",
+                    fs.sb.free_inodes_count
+                );
+            }
+        }
     }
 }

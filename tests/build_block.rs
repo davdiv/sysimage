@@ -135,6 +135,45 @@ disk:
     );
 }
 
+#[test]
+fn rejects_ext4_block_size_below_1024() {
+    let workdir = TempDir::new();
+    let rootfs = workdir.path().join("rootfs");
+    make_rootfs(&rootfs);
+    let output = workdir.path().join("output");
+    let temp = workdir.path().join("temp");
+    let config = format!(
+        r#"
+name: invalid-ext4-block-size
+version: "1"
+arch: x86_64
+input: {rootfs}
+outputDirectory: {output}
+tempDirectory: {temp}
+disk:
+  boot:
+    type: gpt
+    partitions:
+      - name: root
+        type: 0FC63DAF-8483-4772-8E79-3D69D8477DE4
+        content:
+          type: ext4
+          blockSize: 512
+"#,
+        rootfs = rootfs.display(),
+        output = output.display(),
+        temp = temp.display(),
+    );
+    let config_path = workdir.path().join("sysimage.config.yml");
+    fs::write(&config_path, config).unwrap();
+
+    let error = build_from_file(&config_path).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ext4 blockSize must be at least 1024 (got 512)"
+    );
+}
+
 /// Build-time rendered ext4 blocks write the in-memory tree straight into the
 /// new filesystem; xattrs must survive that path.
 #[cfg(unix)]
