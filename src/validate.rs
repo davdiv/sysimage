@@ -63,7 +63,7 @@ pub fn validate(instance: &Value, schema: &Value) -> Result<()> {
 fn refine_oneof(
     root: &Value,
     root_instance: &Value,
-    err: &jsonschema::ValidationError,
+    err: &jsonschema::ValidationError<'_>,
 ) -> Option<(String, String)> {
     let context = match err.kind() {
         ValidationErrorKind::OneOfNotValid { context } => context,
@@ -112,7 +112,7 @@ fn refine_oneof(
 ///
 /// Returns `None` when the error is not an `anyOf` failure or no non-null
 /// branch error is found.
-fn refine_anyof(err: &jsonschema::ValidationError) -> Option<(String, String)> {
+fn refine_anyof(err: &jsonschema::ValidationError<'_>) -> Option<(String, String)> {
     let context = match err.kind() {
         ValidationErrorKind::AnyOf { context } => context,
         _ => return None,
@@ -139,7 +139,7 @@ fn refine_anyof(err: &jsonschema::ValidationError) -> Option<(String, String)> {
 
 /// Like [`refine_oneof`] but operates on a single nested error rather than the
 /// root schema/instance (best-effort, used only to recurse from [`refine_anyof`]).
-fn refine_oneof_err(err: &jsonschema::ValidationError) -> Option<(String, String)> {
+fn refine_oneof_err(err: &jsonschema::ValidationError<'_>) -> Option<(String, String)> {
     let context = match err.kind() {
         ValidationErrorKind::OneOfNotValid { context } => context,
         _ => return None,

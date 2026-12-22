@@ -52,15 +52,11 @@ tar = "0.4"           # ustar archive artifacts (format: "tar")
 hadris-fat = { version = "2.5.0", features = ["cache"] }  # FAT12/16/32 writer; `cache` enables the write-back FAT-sector cache for fast cluster allocation during install
 hadris-cpio = "2.5.0"    # CPIO newc writer  (default features include std/sync/read/write)
 hadris-part = { version = "2.5.0", features = ["std", "write", "rand", "crc"] }
-# Filesystem drivers. The published packages are `rust-fs-*` (formerly
-# `am-fs-*`); their library crates keep the `fs_*` names used in the source.
-# `rust-fs-erofs` 0.5.1+ requires newer `rust-fs-core` lines while
-# `rust-fs-ext4` 0.8 still uses core 0.3; linking both core versions
-# duplicates the `fs_core_*` FFI symbols, so hold erofs on 0.5.0 until
-# ext4 catches up.
-rust-fs-erofs = "=0.5.0"
-rust-fs-ext4 = "0.8.0"
-rust-fs-core = "0.3.17"
+# Filesystem drivers. Keep erofs at 0.7: 0.8+ needs core 0.7, while ext4 0.9
+# uses core 0.5; linking both core versions duplicates the `fs_core_*` symbols.
+rust-fs-erofs = "0.7"
+rust-fs-ext4 = "0.9"
+rust-fs-core = "0.5"
 # LUKS2 (pure-Rust writer + reader; luks-core is used for read/decrypt interop)
 luks_core = { version = "0.2", package = "luks-core" }
 # Crypto primitives for the LUKS2 writer. luks-core (reader) still pins older
@@ -85,7 +81,7 @@ zeroize = "1"
 senc = { path = "crates/senc" }
 thiserror = "2"
 schemars = "1.2.3"
-jsonschema = { version = "0.66", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 # Interface address enumeration for `sysimage netboot --interface` (pure-Rust
 # wrapper over the getifaddrs syscall; no subprocess).
 if-addrs = "0.16"
