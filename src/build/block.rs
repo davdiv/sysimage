@@ -264,6 +264,21 @@ fn ext4_group_meta_blocks(group: u64, gdt_blocks: u64) -> u64 {
     }
 }
 
+fn ext4_superblock_group_count(group_count: u64) -> u64 {
+    let mut count = group_count.min(2);
+    for base in [3, 5, 7] {
+        let mut group = base;
+        while group < group_count {
+            count += 1;
+            let Some(next) = group.checked_mul(base) else {
+                break;
+            };
+            group = next;
+        }
+    }
+    count
+}
+
 fn ext4_inode_table_blocks(inodes_per_group: u64, block_size: u64) -> u64 {
     (inodes_per_group * EXT4_INODE_SIZE).div_ceil(block_size)
 }
@@ -303,18 +318,10 @@ fn ext4_capacity_blocks(size_blocks: u64, block_size: u64) -> u64 {
         }
         break (group_count, gdt_blocks, inode_table_blocks);
     };
-    let overhead = (0..group_count)
-        .map(|g| {
-            ext4_group_meta_blocks(g, gdt_blocks)
-                + 2
-                + inode_table_blocks
-                + if g == 0 {
-                    1 + ext4_lost_found_blocks(block_size)
-                } else {
-                    0
-                }
-        })
-        .sum::<u64>();
+    let overhead = group_count * (2 + inode_table_blocks)
+        + ext4_superblock_group_count(group_count) * (1 + gdt_blocks)
+        + 1
+        + ext4_lost_found_blocks(block_size);
     formatted_blocks.saturating_sub(overhead)
 }
 
@@ -378,6 +385,23 @@ pub(crate) fn ext4_min_size(data_size: u64, block_size: u64) -> u64 {
         + 1
         + ext4_lost_found_blocks(block_size);
     let mut size_blocks = need.max(MIN_BLOCKS).max(group0_overhead);
+    if need > 0 {
+        let mut upper_groups = need.div_ceil(bpg / 2).saturating_add(2);
+        assert!(
+            ext4_capacity_blocks(upper_groups * bpg, block_size) >= need,
+            "ext4 capacity upper bound does not fit requested data"
+        );
+        let mut failing_groups = 0;
+        while failing_groups + 1 < upper_groups {
+            let mid_groups = failing_groups + (upper_groups - failing_groups) / 2;
+            if ext4_capacity_blocks(mid_groups * bpg, block_size) < need {
+                failing_groups = mid_groups;
+            } else {
+                upper_groups = mid_groups;
+            }
+        }
+        size_blocks = size_blocks.max(failing_groups * bpg + 1);
+    }
     loop {
         let capacity = ext4_capacity_blocks(size_blocks, block_size);
         if capacity >= need {
@@ -919,7 +943,8 @@ mod ext4_min_tests {
     use super::{
         EXT4_MIN_LAST_GROUP_DATA_BLOCKS, ext4_blocks_per_group, ext4_capacity_blocks,
         ext4_gdt_blocks, ext4_group_meta_blocks, ext4_inode_table_blocks, ext4_inodes_count,
-        ext4_lost_found_blocks, ext4_min_size,
+        ext4_lost_found_blocks, ext4_min_size, ext4_next_inode_count_crossing,
+        ext4_superblock_group_count,
     };
     use fs_ext4::block_io::BlockDevice;
     use fs_ext4::features::FsFlavor;
@@ -1066,6 +1091,8 @@ mod ext4_min_tests {
                 ),
                 ("small", 16, None),
                 ("multiple groups", 2 * bpg + 5, None),
+                ("several groups", 5 * bpg + 123, None),
+                ("many groups", 12 * bpg + 2200, None),
             ];
 
             for (name, need, zone) in cases {
@@ -1080,6 +1107,15 @@ mod ext4_min_tests {
                         "{block_size}-byte blocks, {name}: expected minimum above crossing at {end}, got {s0}"
                     );
                 }
+                let previous = s0 - 1;
+                assert!(
+                    ext4_capacity_blocks(previous, block_size) < need
+                        || ext4_capacity_blocks(
+                            ext4_next_inode_count_crossing(previous, block_size),
+                            block_size
+                        ) < need,
+                    "{block_size}-byte blocks, {name}: {previous} blocks is already valid for all larger sizes"
+                );
                 let sweep_end = s0 + bpg + t + 200;
                 for size_blocks in s0..=sweep_end {
                     assert!(
@@ -1089,6 +1125,38 @@ mod ext4_min_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ext4_superblock_group_count_matches_group_predicate() {
+        for group_count in 0..1024 {
+            assert_eq!(
+                ext4_superblock_group_count(group_count),
+                (0..group_count)
+                    .filter(|&group| super::group_has_super(group))
+                    .count() as u64,
+                "{group_count} groups"
+            );
+        }
+    }
+
+    #[test]
+    fn ext4_min_size_handles_four_tib_volumes() {
+        let data_size = 4 * 1024 * 1024 * 1024 * 1024u64;
+        for block_size in [2048u64, 4096] {
+            let need = data_size.div_ceil(block_size);
+            let size_blocks = ext4_min_size(data_size, block_size) / block_size;
+            assert!(
+                ext4_capacity_blocks(size_blocks, block_size) >= need,
+                "{block_size}-byte blocks: {size_blocks} blocks do not fit {need} data blocks"
+            );
+            let crossing = ext4_next_inode_count_crossing(size_blocks, block_size);
+            assert!(
+                ext4_capacity_blocks(crossing, block_size) >= need,
+                "{block_size}-byte blocks: next crossing at {crossing} holds only {} of {need} data blocks",
+                ext4_capacity_blocks(crossing, block_size)
+            );
         }
     }
 
