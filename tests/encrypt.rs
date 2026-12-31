@@ -164,10 +164,10 @@ fn read_virtual_file(r: &ResolvedInput) -> Vec<u8> {
 }
 
 /// Navigate an in-memory tree to a regular file's content.
-fn tree_file<'a>(node: &'a TreeNode, path: &[&str]) -> Option<&'a [u8]> {
+fn tree_file(node: &TreeNode, path: &[&str]) -> Option<Vec<u8>> {
     match path.split_first() {
         None => match node {
-            TreeNode::File { content, .. } => Some(content),
+            TreeNode::File { content, .. } => Some(content.read_bytes().unwrap()),
             _ => None,
         },
         Some((first, rest)) => match node {
@@ -545,7 +545,7 @@ dmVerity:
     let placed = tree_file(&tree, &["etc", "encrypt", "cred.enc"])
         .expect("initramfs must contain etc/encrypt/cred.enc");
     assert_eq!(&placed[..4], b"SENC");
-    let plaintext = decrypt_envelope(placed, &derived_key()).expect("decrypt");
+    let plaintext = decrypt_envelope(&placed, &derived_key()).expect("decrypt");
     assert_eq!(plaintext, b"super-secret-luks-key-material\n");
 }
 

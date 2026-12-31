@@ -1,14 +1,18 @@
 //! Artifact builders (erofs/cpio/uki/veritytab).
 
+use std::fs::File;
+use std::io::Seek;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use base64::Engine;
 use serde_json::json;
 
 use super::BuildContext;
-use crate::archive::{build_archive, collect_tree};
-use crate::dmverity::verity_format;
-use crate::erofs::{ErofsCompression, build_erofs_image_owned, erofs_set_uuid};
+use crate::archive::{build_archive_with_temp_directory, collect_tree_with_temp_directory};
+use crate::dmverity::{VerityFormatResult, verity_format_to};
+use crate::erofs::{erofs_set_uuid_at, lz4_options, stream_erofs_image};
 use crate::error::{Error, Result};
 use crate::hash;
 use crate::input::{ResolvedFileEntry, ResolvedFilesSet, ResolvedSource};
@@ -87,46 +91,34 @@ fn build_erofs_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
         "  EROFS \"{name}\": collecting {} input(s) ...",
         cfg.input.len()
     );
-    let root = collect_tree(&resolved)?;
-    // The file set is no longer needed once the tree is in memory. Dropping it
-    // early also releases any virtual-tree sources held by `in:` inputs.
+    let root = collect_tree_with_temp_directory(&resolved, Some(&ctx.build_temp_directory))?;
     drop(resolved);
     eprintln!("  EROFS \"{name}\": building image ...");
 
-    let mut image = build_erofs_image_owned(
+    let salt_bytes = hex::decode(&dm_verity.salt)
+        .map_err(|e| Error::msg(format!("invalid dm-verity salt: {e}")))?;
+    #[cfg(unix)]
+    let mut image = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(&ctx.build_temp_directory)?;
+    #[cfg(not(unix))]
+    let mut image = tempfile::NamedTempFile::new_in(&ctx.build_temp_directory)?;
+    let size = stream_erofs_image(
         root,
         erofs.block_size,
         erofs.timestamp,
-        ErofsCompression::Lz4,
+        lz4_options(erofs.block_size),
+        image.as_file_mut(),
     )?;
 
-    // Pad to the verity block alignment before hashing (matches `alignFileSize`).
-    let align = std::cmp::max(dm_verity.data_block_size, dm_verity.hash_block_size) as usize;
-    let rem = image.len() % align;
-    if rem != 0 {
-        image.resize(image.len() + (align - rem), 0);
-    }
-
-    let content_hash = hash::hash_content(&[&image]);
-    let salt_bytes = hex::decode(&dm_verity.salt)
-        .map_err(|e| Error::msg(format!("invalid dm-verity salt: {e}")))?;
-    let uuid_input = hash::hash_content(&[
-        &content_hash,
-        json!({ "dataBlockSize": dm_verity.data_block_size, "hashBlockSize": dm_verity.hash_block_size }).to_string().as_bytes(),
-        &salt_bytes,
-    ]);
-    let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&uuid_input[..16]);
-    let uuid_str = erofs_set_uuid(&mut image, uuid)?;
-
-    let res = verity_format(
-        &mut image,
-        &salt_bytes,
+    let (uuid_str, res) = finish_erofs_artifact(
+        image.as_file_mut(),
+        size,
         dm_verity.data_block_size,
         dm_verity.hash_block_size,
-        uuid,
+        &salt_bytes,
     )?;
-
+    let (_, output_file) = image.keep().map_err(|err| err.error)?;
     ctx.set_verity(
         name,
         crate::build::VerityMetadata {
@@ -138,10 +130,45 @@ fn build_erofs_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
             salt: dm_verity.salt.clone(),
         },
     );
-
-    let output_file = ctx.create_temp_file();
-    std::fs::write(&output_file, &image)?;
     Ok(output_file)
+}
+
+fn finish_erofs_artifact(
+    image: &mut File,
+    size: u64,
+    data_block_size: u32,
+    hash_block_size: u32,
+    salt: &[u8],
+) -> Result<(String, VerityFormatResult)> {
+    // Pad to the verity block alignment before hashing (matches `alignFileSize`).
+    let align = data_block_size.max(hash_block_size);
+    if align == 0 {
+        return Err(Error::msg("verity block size is zero"));
+    }
+    let padded_size = crate::size::align_size(size, u64::from(align));
+    image.set_len(padded_size)?;
+    image.rewind()?;
+    let content_hash = hash::hash_reader(image)?;
+
+    let uuid_input = hash::hash_content(&[
+        &content_hash,
+        json!({ "dataBlockSize": data_block_size, "hashBlockSize": hash_block_size })
+            .to_string()
+            .as_bytes(),
+        salt,
+    ]);
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&uuid_input[..16]);
+    let uuid_str = erofs_set_uuid_at(image, uuid)?;
+    let res = verity_format_to(
+        image,
+        padded_size,
+        salt,
+        data_block_size,
+        hash_block_size,
+        uuid,
+    )?;
+    Ok((uuid_str, res))
 }
 
 /// Merge the top-level erofs settings with the artifact's overrides.
@@ -175,7 +202,7 @@ fn merge_dm_verity(
 /// substitution, `build:` dispatch, and `in:` descent), and
 /// `${CONTENTHASH}` / `${VAR}` in the destination names are substituted. The
 /// returned set carries resolved sources (local paths, virtual files, or
-/// virtual trees) and can be passed directly to [`build_archive`] or
+/// virtual trees) and can be passed directly to [`crate::archive::build_archive`] or
 /// [`compute_content_sizes`](crate::archive::compute_content_sizes).
 pub fn resolve_files_set(ctx: &BuildContext, input: &ConfigFilesSet) -> Result<ResolvedFilesSet> {
     let mut resolved: ResolvedFilesSet = Vec::with_capacity(input.len());
@@ -231,7 +258,13 @@ pub fn build_cpio_artifact(
     let resolved = resolve_files_set(ctx, &input)?;
 
     let output_file = ctx.create_temp_file();
-    build_archive(&resolved, fmt, &output_file, level)?;
+    build_archive_with_temp_directory(
+        &resolved,
+        fmt,
+        &output_file,
+        level,
+        Some(&ctx.build_temp_directory),
+    )?;
     Ok(output_file)
 }
 
@@ -287,11 +320,12 @@ pub(crate) fn file_or_cpio_directory(ctx: &BuildContext, input: &str) -> Result<
                 exclude_patterns: None,
             }];
             let output_file = ctx.create_temp_file();
-            build_archive(
+            build_archive_with_temp_directory(
                 &resolved,
                 ctx.config.cpio.format.unwrap_or(ArchiveFormat::Cpio),
                 &output_file,
                 ctx.config.cpio.compression_level,
+                Some(&ctx.build_temp_directory),
             )?;
             Ok(output_file)
         }
@@ -783,4 +817,156 @@ fn build_reencrypt_artifact(ctx: &BuildContext, name: &str) -> Result<PathBuf> {
     let output_file = ctx.create_temp_file();
     std::fs::write(&output_file, &new_envelope)?;
     Ok(output_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+    use std::sync::Arc;
+
+    use fs_erofs::mkfs::{BuildOptions, Node, NodeMeta, build_image, build_image_with};
+
+    use super::*;
+    use crate::archive::{FileSource, collect_tree};
+    use crate::dmverity::verity_format;
+    use crate::erofs::erofs_set_uuid;
+    use crate::input::VirtualFile;
+
+    #[test]
+    fn file_backed_erofs_and_verity_match_in_memory() {
+        const BLOCK_SIZE: u32 = 4096;
+        const DATA_BLOCK_SIZE: u32 = 512;
+        const HASH_BLOCK_SIZE: u32 = 8192;
+        const SALT: &[u8] = b"sample salt";
+        let data: Vec<u8> = (0..300_000u32)
+            .scan(13u32, |state, _| {
+                *state ^= *state << 13;
+                *state ^= *state >> 17;
+                *state ^= *state << 5;
+                Some(*state as u8)
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local");
+        std::fs::write(&path, &data).unwrap();
+        let entries = vec![
+            ResolvedFileEntry {
+                destination: "local".into(),
+                source: ResolvedSource::Path(path),
+                include_pattern: None,
+                exclude_patterns: None,
+            },
+            ResolvedFileEntry {
+                destination: "virtual".into(),
+                source: ResolvedSource::File(VirtualFile {
+                    size: 8192,
+                    meta: None,
+                    open: Arc::new(|| Ok(Box::new(Cursor::new(vec![42; 8192])))),
+                }),
+                include_pattern: None,
+                exclude_patterns: None,
+            },
+        ];
+        let root = collect_tree(&entries).unwrap();
+        drop(entries);
+        let crate::archive::TreeNode::Dir { children, .. } = &root else {
+            unreachable!()
+        };
+        let mut reference_files = std::collections::BTreeMap::new();
+        for (name, node) in children {
+            let crate::archive::TreeNode::File { meta, content } = node else {
+                unreachable!()
+            };
+            assert!(matches!(content, FileSource::Reader { .. }));
+            reference_files.insert(
+                name.clone(),
+                Node::File {
+                    mode: 0o100000 | meta.perms as u16,
+                    data: if name == "local" {
+                        data.clone()
+                    } else {
+                        vec![42; 8192]
+                    },
+                    meta: NodeMeta {
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        ..NodeMeta::default()
+                    },
+                    xattrs: Vec::new(),
+                },
+            );
+        }
+        let reference = || Node::Dir {
+            mode: 0o040755,
+            entries: reference_files
+                .iter()
+                .map(|(name, node)| {
+                    let Node::File {
+                        mode, data, meta, ..
+                    } = node
+                    else {
+                        unreachable!()
+                    };
+                    (
+                        name.clone(),
+                        Node::File {
+                            mode: *mode,
+                            data: data.clone(),
+                            meta: *meta,
+                            xattrs: Vec::new(),
+                        },
+                    )
+                })
+                .collect(),
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        };
+        for compressed in [false, true] {
+            let options = || {
+                if compressed {
+                    lz4_options(BLOCK_SIZE)
+                } else {
+                    BuildOptions::default()
+                }
+            };
+            let mut expected = if compressed {
+                build_image_with(reference(), 12, options()).unwrap()
+            } else {
+                build_image(reference(), 12).unwrap()
+            };
+            expected.resize(expected.len().next_multiple_of(HASH_BLOCK_SIZE as usize), 0);
+            let content_hash = hash::hash_content(&[&expected]);
+            let uuid = hash::hash_content(&[
+                &content_hash,
+                br#"{"dataBlockSize":512,"hashBlockSize":8192}"#,
+                SALT,
+            ])[..16]
+                .try_into()
+                .unwrap();
+            let expected_uuid = erofs_set_uuid(&mut expected, uuid).unwrap();
+            let expected_verity =
+                verity_format(&mut expected, SALT, DATA_BLOCK_SIZE, HASH_BLOCK_SIZE, uuid).unwrap();
+            assert!(
+                expected.len() as u64 - expected_verity.hash_offset
+                    > 2 * u64::from(HASH_BLOCK_SIZE)
+            );
+
+            let mut image = tempfile::tempfile().unwrap();
+            let size =
+                stream_erofs_image(root.clone(), BLOCK_SIZE, 0, options(), &mut image).unwrap();
+            let (uuid, verity) =
+                finish_erofs_artifact(&mut image, size, DATA_BLOCK_SIZE, HASH_BLOCK_SIZE, SALT)
+                    .unwrap();
+            let mut actual = Vec::new();
+            image.rewind().unwrap();
+            image.read_to_end(&mut actual).unwrap();
+            assert!(
+                actual == expected,
+                "artifact bytes differ (compressed={compressed})"
+            );
+            assert_eq!(uuid, expected_uuid);
+            assert_eq!(verity.hash_offset, expected_verity.hash_offset);
+            assert_eq!(verity.root_hash, expected_verity.root_hash);
+        }
+    }
 }

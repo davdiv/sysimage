@@ -177,6 +177,73 @@ dmVerity:
         "names: {names:?}"
     );
     assert!(names.contains(&"var".to_string()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rootfs = lvm
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str().unwrap().starts_with("rootfs-"))
+            .unwrap();
+        let image = output.join(rootfs["content"]["file"].as_str().unwrap());
+        let reference = workdir.path().join("default-mode");
+        fs::write(&reference, []).unwrap();
+        assert_eq!(
+            fs::metadata(image).unwrap().permissions().mode(),
+            fs::metadata(reference).unwrap().permissions().mode()
+        );
+    }
+}
+
+#[test]
+fn removes_staged_erofs_when_verity_fails() {
+    let dir = TempDir::new();
+    let rootfs = dir.path().join("rootfs");
+    make_rootfs(&rootfs);
+    let output = dir.path().join("output");
+    let temp = dir.path().join("temp");
+    let config = format!(
+        r#"
+name: failed-erofs
+version: "1"
+arch: x86_64
+input: {rootfs}
+outputDirectory: {output}
+tempDirectory: {temp}
+build:
+  erofs:
+    rootfs:
+      input:
+        - destination: ""
+          input: "."
+disk:
+  boot:
+    type: image
+    input: build:erofs:rootfs
+dmVerity:
+  salt: "{salt}"
+"#,
+        rootfs = rootfs.display(),
+        output = output.display(),
+        temp = temp.display(),
+        salt = "ab".repeat(257),
+    );
+    let config_path = dir.path().join("sysimage.config.yml");
+    fs::write(&config_path, config).unwrap();
+    let Err(error) = build_from_file(&config_path) else {
+        panic!("expected invalid salt error");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("verity salt longer than 256 bytes"),
+        "{error}"
+    );
+    let build_dir = fs::read_dir(temp).unwrap().next().unwrap().unwrap().path();
+    assert!(fs::read_dir(build_dir).unwrap().next().is_none());
 }
 
 #[test]

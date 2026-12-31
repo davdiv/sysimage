@@ -9,15 +9,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub use hadris_cpio::FileType;
 use hadris_cpio::{CpioArchiveReader, CpioArchiveWriter, CpioWriteOptions, FileNode, FileTree};
 
 use crate::error::{Error, Result};
-use crate::input::{ResolvedFilesSet, ResolvedSource};
+use crate::input::{ReadSeek, ResolvedFilesSet, ResolvedSource};
 use crate::model::config::ArchiveFormat;
 
 /// Filesystem metadata kept for every archive/erofs entry.
@@ -47,7 +47,57 @@ impl Meta {
     }
 }
 
-/// A node in the in-memory file tree shared by the archive and EROFS builders.
+/// A file's size and reopenable content.
+#[derive(Clone)]
+pub enum FileSource {
+    Bytes(Vec<u8>),
+    Reader {
+        size: u64,
+        open: Arc<dyn Fn() -> Result<Box<dyn ReadSeek>> + Send + Sync>,
+    },
+}
+
+impl FileSource {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::Reader { size, .. } => *size,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn open(&self) -> Result<Box<dyn ReadSeek + '_>> {
+        match self {
+            Self::Bytes(bytes) => Ok(Box::new(Cursor::new(bytes.as_slice()))),
+            Self::Reader { open, .. } => open(),
+        }
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open()?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn into_reader(self) -> Result<Box<dyn ReadSeek>> {
+        match self {
+            Self::Bytes(bytes) => Ok(Box::new(Cursor::new(bytes))),
+            Self::Reader { open, .. } => open(),
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            source => source.read_bytes(),
+        }
+    }
+}
+
+/// A node in the metadata tree shared by the archive and EROFS builders.
 #[derive(Clone)]
 pub enum TreeNode {
     Dir {
@@ -56,7 +106,7 @@ pub enum TreeNode {
     },
     File {
         meta: Meta,
-        content: Vec<u8>,
+        content: FileSource,
     },
     Symlink {
         meta: Meta,
@@ -119,8 +169,8 @@ fn measure_tree(node: &TreeNode, block_size: u64, sizes: &mut ContentSizes, is_r
             }
         }
         TreeNode::File { content, .. } => {
-            sizes.total_size += content.len() as u64;
-            sizes.size_on_disk += crate::size::align_size(content.len() as u64, block_size);
+            sizes.total_size += content.len();
+            sizes.size_on_disk += crate::size::align_size(content.len(), block_size);
             sizes.file_count += 1;
         }
         TreeNode::Symlink { target, .. } => {
@@ -157,7 +207,17 @@ pub fn build_archive(
     output_file: &Path,
     compression_level: i32,
 ) -> Result<()> {
-    let root = collect_tree(files_set)?;
+    build_archive_with_temp_directory(files_set, format, output_file, compression_level, None)
+}
+
+pub(crate) fn build_archive_with_temp_directory(
+    files_set: &ResolvedFilesSet,
+    format: ArchiveFormat,
+    output_file: &Path,
+    compression_level: i32,
+    temp_directory: Option<&Path>,
+) -> Result<()> {
+    let root = collect_tree_with_temp_directory(files_set, temp_directory)?;
     build_archive_from_tree(&root, format, output_file, compression_level)
 }
 
@@ -166,6 +226,13 @@ pub fn build_archive(
 /// Local-path sources are walked from disk; virtual files are read in
 /// memory; virtual trees are walked in-memory through their FS backend.
 pub fn collect_tree(files_set: &ResolvedFilesSet) -> Result<TreeNode> {
+    collect_tree_with_temp_directory(files_set, None)
+}
+
+pub(crate) fn collect_tree_with_temp_directory(
+    files_set: &ResolvedFilesSet,
+    temp_directory: Option<&Path>,
+) -> Result<TreeNode> {
     let mut root = TreeNode::Dir {
         meta: Meta::default_dir(),
         children: BTreeMap::new(),
@@ -180,29 +247,31 @@ pub fn collect_tree(files_set: &ResolvedFilesSet) -> Result<TreeNode> {
                 let meta = fs::symlink_metadata(source)
                     .map_err(|e| Error::msg(format!("Cannot stat input \"{source:?}\": {e}")))?;
                 if meta.is_dir() {
-                    walk_source_dir(source, destination, includes, excludes, &mut root)?;
+                    walk_source_dir(
+                        source,
+                        destination,
+                        includes,
+                        excludes,
+                        &mut root,
+                        temp_directory,
+                    )?;
                 } else {
                     // A single file/symlink/device → placed at `destination`.
                     let entry_meta = read_meta(&meta, source)?;
                     insert_leaf(
                         &mut root,
                         destination,
-                        make_leaf(&meta, entry_meta, source)?,
+                        make_leaf(&meta, entry_meta, source, temp_directory)?,
                     );
                 }
             }
             ResolvedSource::File(vf) => {
-                use std::io::Read as _;
-                let mut r = (vf.open)()?;
-                let mut content = Vec::with_capacity(vf.size as usize);
-                r.read_to_end(&mut content)
-                    .map_err(|e| Error::msg(format!("Cannot read input: {e}")))?;
                 insert_leaf(
                     &mut root,
                     destination,
                     TreeNode::File {
                         meta: vf.meta.clone().unwrap_or_else(|| file_meta(0o644)),
-                        content,
+                        content: vf.source(),
                     },
                 );
             }
@@ -221,6 +290,7 @@ fn walk_source_dir(
     includes: &[String],
     excludes: &[String],
     root: &mut TreeNode,
+    temp_directory: Option<&Path>,
 ) -> Result<()> {
     let include_pats = compile_patterns(includes);
     let exclude_pats = compile_patterns(excludes);
@@ -250,7 +320,11 @@ fn walk_source_dir(
         let meta = fs::symlink_metadata(entry.path())
             .map_err(|e| Error::msg(format!("walkdir metadata: {e}")))?;
         let m = read_meta(&meta, entry.path())?;
-        insert_leaf(root, &name, make_leaf(&meta, m, entry.path())?);
+        insert_leaf(
+            root,
+            &name,
+            make_leaf(&meta, m, entry.path(), temp_directory)?,
+        );
     }
     Ok(())
 }
@@ -407,7 +481,12 @@ fn read_xattrs(_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 /// Build a leaf [`TreeNode`] from a single (non-directory) source path.
-fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
+fn make_leaf(
+    meta: &fs::Metadata,
+    m: Meta,
+    source: &Path,
+    temp_directory: Option<&Path>,
+) -> Result<TreeNode> {
     let ft = meta.file_type();
     if ft.is_symlink() {
         let target = fs::read_link(source)?;
@@ -416,7 +495,7 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
             target: target.to_string_lossy().into_owned(),
         })
     } else if ft.is_file() {
-        let content = fs::read(source)?;
+        let content = local_file_source(source, meta.len(), temp_directory)?;
         Ok(TreeNode::File { meta: m, content })
     } else if ft.is_dir() {
         Ok(TreeNode::Dir {
@@ -448,6 +527,35 @@ fn make_leaf(meta: &fs::Metadata, m: Meta, source: &Path) -> Result<TreeNode> {
     }
 }
 
+fn local_file_source(path: &Path, size: u64, temp_directory: Option<&Path>) -> Result<FileSource> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io;
+
+        const SYSFS_MAGIC: rustix::fs::FsWord = 0x6265_6572;
+        let fs_type = rustix::fs::statfs(path).map_err(io::Error::from)?.f_type;
+        if matches!(fs_type, rustix::fs::PROC_SUPER_MAGIC | SYSFS_MAGIC) {
+            let mut spool = match temp_directory {
+                Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
+                None => tempfile::NamedTempFile::new()?,
+            };
+            let size = io::copy(&mut fs::File::open(path)?, &mut spool)?;
+            let spool = spool.into_temp_path();
+            return Ok(FileSource::Reader {
+                size,
+                open: Arc::new(move || Ok(Box::new(fs::File::open(&spool)?))),
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = temp_directory;
+    let path = path.to_owned();
+    Ok(FileSource::Reader {
+        size,
+        open: Arc::new(move || Ok(Box::new(fs::File::open(&path)?))),
+    })
+}
+
 /// Insert a regular file (mode 0644, root-owned) at `path` relative to the
 /// tree root, creating synthetic parent directories as needed. An existing
 /// node at `path` is replaced.
@@ -457,7 +565,7 @@ pub fn insert_file(root: &mut TreeNode, path: &str, content: Vec<u8>) {
         path,
         TreeNode::File {
             meta: file_meta(0o644),
-            content,
+            content: FileSource::Bytes(content),
         },
     );
 }
@@ -519,53 +627,47 @@ fn get_or_create_child_dir<'a>(node: &'a mut TreeNode, name: &str) -> &'a mut Tr
 // ---------------------------------------------------------------------------
 
 /// Convert the in-memory tree into a hadris [`FileTree`].
-fn tree_to_file_tree(root: &TreeNode) -> FileTree {
+fn tree_to_file_tree(root: &TreeNode) -> Result<FileTree> {
     let mut out = FileTree::new();
     if let TreeNode::Dir { children, .. } = root {
         for (name, node) in children {
-            if let Some(fn_node) = to_file_node(name, node) {
-                out.add(fn_node);
-            }
+            out.add(to_file_node(name, node)?);
         }
     }
-    out
+    Ok(out)
 }
 
-fn to_file_node(name: &str, node: &TreeNode) -> Option<FileNode> {
-    match node {
+fn to_file_node(name: &str, node: &TreeNode) -> Result<FileNode> {
+    Ok(match node {
         TreeNode::Dir { meta, children } => {
             let mut kids = Vec::new();
             for (n, c) in children {
-                if let Some(fn_node) = to_file_node(n, c) {
-                    kids.push(fn_node);
-                }
+                kids.push(to_file_node(n, c)?);
             }
-            Some(FileNode::dir_with_owner(
-                name, kids, meta.perms, meta.uid, meta.gid, meta.mtime,
-            ))
+            FileNode::dir_with_owner(name, kids, meta.perms, meta.uid, meta.gid, meta.mtime)
         }
-        TreeNode::File { meta, content } => Some(FileNode::file_with_owner(
+        TreeNode::File { meta, content } => FileNode::file_with_owner(
             name,
-            content.clone(),
+            content.read_bytes()?,
             meta.perms,
             meta.uid,
             meta.gid,
             meta.mtime,
-        )),
-        TreeNode::Symlink { meta, target } => Some(FileNode::Symlink {
+        ),
+        TreeNode::Symlink { meta, target } => FileNode::Symlink {
             name: std::sync::Arc::new(name.to_string()),
             target: target.clone(),
             permissions: meta.perms,
             uid: meta.uid,
             gid: meta.gid,
             mtime: meta.mtime,
-        }),
+        },
         TreeNode::Device {
             meta,
             dev_type,
             major,
             minor,
-        } => Some(FileNode::DeviceNode {
+        } => FileNode::DeviceNode {
             name: std::sync::Arc::new(name.to_string()),
             device_type: *dev_type,
             major: *major,
@@ -574,19 +676,19 @@ fn to_file_node(name: &str, node: &TreeNode) -> Option<FileNode> {
             uid: meta.uid,
             gid: meta.gid,
             mtime: meta.mtime,
-        }),
-        TreeNode::Fifo { meta } => Some(FileNode::Fifo {
+        },
+        TreeNode::Fifo { meta } => FileNode::Fifo {
             name: std::sync::Arc::new(name.to_string()),
             permissions: meta.perms,
             uid: meta.uid,
             gid: meta.gid,
             mtime: meta.mtime,
-        }),
-    }
+        },
+    })
 }
 
 fn write_cpio(root: &TreeNode, output_file: &Path, compression_level: i32) -> Result<()> {
-    let tree = tree_to_file_tree(root);
+    let tree = tree_to_file_tree(root)?;
     let file = fs::File::create(output_file)?;
     let encoder = zstd::stream::Encoder::new(file, compression_level)
         .map_err(|e| Error::msg(format!("zstd encoder: {e}")))?;
@@ -697,14 +799,14 @@ fn append_tar_node<W: Write>(
             append_tree_tar(builder, path, node)?;
         }
         TreeNode::File { meta, content } => {
-            header.set_size(content.len() as u64);
+            header.set_size(content.len());
             header.set_mode(meta.perms);
             header.set_uid(meta.uid as u64);
             header.set_gid(meta.gid as u64);
             header.set_mtime(meta.mtime as u64);
             header.set_entry_type(tar::EntryType::Regular);
             builder
-                .append_data(&mut header, path, &content[..])
+                .append_data(&mut header, path, content.open()?)
                 .map_err(io_err)?;
         }
         TreeNode::Symlink { meta, target } => {
@@ -857,7 +959,7 @@ fn extract_cpio_to_tree<R: Read>(reader: R) -> Result<TreeNode> {
                     &path,
                     TreeNode::File {
                         meta: file_meta(mode),
-                        content: data,
+                        content: FileSource::Bytes(data),
                     },
                 );
             }
@@ -988,7 +1090,7 @@ fn extract_tar_to_tree<R: Read>(reader: R) -> Result<TreeNode> {
                     &path,
                     TreeNode::File {
                         meta,
-                        content: data,
+                        content: FileSource::Bytes(data),
                     },
                 );
             }
@@ -1048,5 +1150,49 @@ fn file_meta(mode: u16) -> Meta {
         gid: 0,
         mtime: 0,
         xattrs: Vec::new(),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::input::ResolvedFileEntry;
+
+    #[test]
+    fn procfs_spool_uses_supplied_directory_without_retaining_a_descriptor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = Path::new("/proc/version");
+        let expected = fs::read(source).unwrap();
+        let files = vec![ResolvedFileEntry {
+            destination: "version".into(),
+            source: ResolvedSource::Path(source.to_owned()),
+            include_pattern: None,
+            exclude_patterns: None,
+        }];
+        let root = collect_tree_with_temp_directory(&files, Some(scratch.path())).unwrap();
+        let mut spools = fs::read_dir(scratch.path()).unwrap();
+        let spool = spools
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .canonicalize()
+            .unwrap();
+        assert!(spools.next().is_none());
+        assert!(
+            !fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+                .any(|path| path == spool)
+        );
+        let TreeNode::Dir { children, .. } = &root else {
+            panic!("expected root directory");
+        };
+        let TreeNode::File { content, .. } = &children["version"] else {
+            panic!("expected regular file");
+        };
+        assert_eq!(content.read_bytes().unwrap(), expected);
+        drop(root);
+        assert!(!spool.exists());
     }
 }
