@@ -53,13 +53,11 @@ hadris-fat = { version = "2.5.0", features = ["cache"] }  # FAT12/16/32 writer; 
 hadris-cpio = "2.5.0"    # CPIO newc writer  (default features include std/sync/read/write)
 hadris-part = { version = "2.5.0", features = ["std", "write", "rand", "crc"] }
 # Filesystem drivers (`rust-fs-*` packages; library crates are `fs_*`).
-# Keep erofs at 0.7: 0.8+ needs core 0.7, while ext4 0.9 uses core 0.5, and
-# linking two core versions duplicates the `fs_core_*` symbols. erofs 0.7
-# accepts any core 0.x, so a plain `cargo update` may add core 0.7 for it;
-# restore a single core with `cargo update -p rust-fs-core@0.7.1 --precise 0.5.2`.
-rust-fs-erofs = "0.7"
-rust-fs-ext4 = "0.9"
-rust-fs-core = "0.5"
+# rust-fs-ext4 pins rust-fs-core to exactly 0.7.1; keep erofs on a release
+# compatible with that core so only one core version is linked.
+rust-fs-erofs = "0.9.1"
+rust-fs-ext4 = "0.11"
+rust-fs-core = "0.7.1"
 # LUKS2 (pure-Rust writer + reader; luks-core is used for read/decrypt interop)
 luks_core = { version = "0.2", package = "luks-core" }
 # Crypto primitives for the LUKS2 writer. luks-core (reader) still pins older
@@ -84,7 +82,7 @@ zeroize = "1"
 senc = { path = "crates/senc" }
 thiserror = "2"
 schemars = "1.2.3"
-jsonschema = { version = "0.67", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 # Interface address enumeration for `sysimage netboot --interface` (pure-Rust
 # wrapper over the getifaddrs syscall; no subprocess).
 if-addrs = "0.16"
